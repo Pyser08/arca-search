@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         아카 AI채팅 자료 검색기
 // @namespace    arca-search
-// @version      1.0.2
+// @version      1.1.0
 // @description  arca.live/b/characterai 글 목록을 직접 모아서 분류·검색·정렬(추천/댓글/조회/최신)하고, 들어올 때마다 새 글을 자동으로 반영합니다.
 // @match        https://arca.live/b/characterai*
 // @run-at       document-idle
@@ -27,6 +27,8 @@ const DEF = {
   delayMs: 1500,      // 페이지 요청 간격 (너무 줄이면 아카에서 막힘)
   fullMaxPages: 300,  // 전체 수집 시 최대 페이지
   pageSize: 60,       // 한 번에 보여줄 결과 수
+  glowCats: "연구소,자료,에셋/모듈봇,AI봇,프롬",  // 이 탭(말머리)의 개념글은 노란 테두리로 반짝임
+  glowRate: 0,        // 0보다 크면: 위 탭에서 추천이 이 수 이상인 글도 반짝임
 };
 
 /* ============================== 저장소 ============================== */
@@ -37,7 +39,7 @@ const cfg = Object.assign({}, DEF, load(K.cfg, {}));
 let posts = load(K.posts, {});          // id -> post
 let meta = load(K.meta, { last: 0, fullPage: 0, fullDone: false });
 let favs = new Set(load(K.fav, []));
-const ui = Object.assign({ q: "", sort: "new", period: "all", ty: "", pl: "", group: true, favOnly: false, theme: "auto" }, load(K.ui, {}));
+const ui = Object.assign({ q: "", sort: "new", period: "all", ty: "", pl: "", group: true, favOnly: false, bestOnly: false, theme: "auto" }, load(K.ui, {}));
 const saveUi = () => save(K.ui, ui);
 
 /* ============================== 분류 규칙 ============================== */
@@ -110,8 +112,8 @@ function parseList(html) {
   }
   return { list: out, blocked: !rows.length && /captcha|challenge|cf-|차단|로그인/i.test(html) };
 }
-async function fetchPage(p) {
-  const res = await fetch(`${BOARD_PATH}?p=${p}`, { credentials: "include" });
+async function fetchPage(p, best) {
+  const res = await fetch(`${BOARD_PATH}?${best ? "mode=best&" : ""}p=${p}`, { credentials: "include" });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const r = parseList(await res.text());
   if (r.blocked) throw new Error("아카에서 요청을 막았어요 (캡차/차단). 잠시 후 다시 해주세요.");
@@ -130,15 +132,19 @@ async function sync(mode) {   // mode: "auto" | "full"
   if (busy) return;
   busy = true; stopReq = false; posts = load(K.posts, posts); setStatus(mode === "full" ? "전체 수집 시작…" : "업데이트 중…");
   const cutoff = Date.now() - cfg.refreshDays * 864e5;
-  let added = 0, page = mode === "full" ? Math.max(1, meta.fullPage || 1) : 1, err = null;
+  let added = 0, err = null;
   try {
+   for (const best of [false, true]) {          // 일반 목록 → 개념글 목록
+    const pk = best ? "bestPage" : "fullPage";
+    let page = mode === "full" ? Math.max(1, meta[pk] || 1) : 1;
     for (; page <= cfg.fullMaxPages && !stopReq; page++) {
-      const list = await fetchPage(page);
-      if (!list.length) { if (mode === "full") meta.fullDone = true; break; }
+      const list = await fetchPage(page, best);
+      if (!list.length) break;
+      if (best) list.forEach(p => { p.best = true; });
       added += upsert(list);
-      if (mode === "full") { meta.fullPage = page + 1; }
+      if (mode === "full") { meta[pk] = page + 1; }
       save(K.posts, posts); save(K.meta, meta);
-      setStatus(`${mode === "full" ? "전체 수집" : "업데이트"} ${page}쪽 · 새 글 ${added}개`);
+      setStatus(`${mode === "full" ? "전체 수집" : "업데이트"}${best ? " (개념글)" : ""} ${page}쪽 · 새 글 ${added}개`);
       if (mode === "auto") {
         // 최근 N일 범위를 다 훑었고, 이미 아는 글까지 내려왔으면 그만
         const oldest = Math.min(...list.map(p => Date.parse(p.d) || Date.now()));
@@ -146,9 +152,10 @@ async function sync(mode) {   // mode: "auto" | "full"
       }
       await sleep(cfg.delayMs + Math.random() * 500);
     }
+   }
   } catch (e) { err = e; }
   meta.last = Date.now(); save(K.meta, meta); save(K.posts, posts);
-  busy = false;
+  busy = false; markPage();
   setStatus(err ? `⚠ ${err.message}` : `완료 · 새 글 ${added}개`, !!err);
   render();
 }
@@ -157,6 +164,9 @@ async function sync(mode) {   // mode: "auto" | "full"
 const DAY = 864e5;
 const PERIODS = { all: 0, w: 7, m: 30, q: 90, y: 365 };
 const SORTS = { new: "최신순", rate: "추천순", cm: "댓글순", view: "조회순", rel: "관련도순" };
+const normCat = s => String(s || "").replace(/\s+/g, "").toLowerCase();
+const glowSet = () => new Set(String(cfg.glowCats).split(",").map(normCat).filter(Boolean));
+const glows = (p, set = glowSet()) => set.has(normCat(p.c)) && (p.best || (cfg.glowRate > 0 && p.r >= cfg.glowRate));
 function groups() {
   const map = new Map();
   for (const p of Object.values(posts)) {
@@ -171,6 +181,7 @@ function groups() {
     Object.assign(g, {
       id: top.id, t: top.t, a: top.a, c: top.c, ty: top.ty, pl: top.pl,
       f: [...new Set(g.ps.flatMap(p => p.f))],
+      best: g.ps.some(p => p.best), glow: g.ps.some(p => glows(p)),
       d: top.d, ts: Date.parse(top.d) || 0,
       r: g.ps.reduce((s, p) => s + p.r, 0), cm: g.ps.reduce((s, p) => s + p.cm, 0), v: g.ps.reduce((s, p) => s + p.v, 0),
     });
@@ -191,7 +202,7 @@ function results() {
   const since = PERIODS[ui.period] ? Date.now() - PERIODS[ui.period] * DAY : 0;
   let gs = groups().filter(g =>
     (!since || g.ts >= since) && (!ui.ty || g.ty === ui.ty) && (!ui.pl || g.pl === ui.pl) &&
-    (!ui.favOnly || favs.has(g.id)) && !P.not.some(w => g.hay.includes(w)));
+    (!ui.favOnly || favs.has(g.id)) && (!ui.bestOnly || g.best) && !P.not.some(w => g.hay.includes(w)));
   if (P.any.length) {
     gs = gs.map(g => {
       let s = 0;
@@ -247,6 +258,10 @@ button,input,select{font:inherit;color:inherit}
 .bd{flex:1;overflow:auto;padding:8px 10px 20px}
 .it{display:grid;grid-template-columns:28px 1fr auto;gap:2px 8px;padding:10px 8px;border-bottom:1px solid var(--bd);align-items:start}
 .it:hover{background:var(--sf)}
+.it.glow{border:2px solid #f5c400;border-radius:10px;margin:4px 0;animation:asglow 1.6s ease-in-out infinite}
+@keyframes asglow{0%,100%{box-shadow:0 0 0 0 rgba(245,196,0,0)}50%{box-shadow:0 0 12px 2px rgba(245,196,0,.75)}}
+@media(prefers-reduced-motion:reduce){.it.glow{animation:none}}
+.b.best{background:#fff3c4;color:#7a5a00}
 .fav{border:0;background:transparent;cursor:pointer;font-size:16px;color:var(--tx2);padding:0;line-height:1.3}
 .fav.on{color:var(--star)}
 .tt{color:var(--tx);text-decoration:none;font-weight:500;word-break:break-all}
@@ -265,7 +280,7 @@ details ol{margin:4px 0 0;padding-left:20px}
 details a{color:var(--tx2)}
 .more{display:block;margin:14px auto;padding:8px 20px}
 .empty{text-align:center;color:var(--tx2);padding:60px 10px;line-height:1.8}
-.set{display:grid;grid-template-columns:auto 90px;gap:6px 10px;font-size:13px;align-items:center}
+.set{display:grid;grid-template-columns:auto auto;gap:6px 10px;font-size:13px;align-items:center}
 .set input{padding:3px 6px;border:1px solid var(--bd);border-radius:6px;background:var(--bg)}
 @media(max-width:640px){.it{grid-template-columns:24px 1fr}.nums{grid-column:2;grid-row:auto}.pn{height:96vh}.ov{padding:2vh 6px}}
 </style>
@@ -284,6 +299,7 @@ details a{color:var(--tx2)}
         <div class="row">
           <div class="seg" id="period"></div>
           <button class="chip" id="group" title="같은 작성자의 버전별 글을 하나로 묶기">버전 묶기</button>
+          <button class="chip" id="bestOnly" title="개념글(추천 많이 받아 개념글로 올라간 글)만">🏅 개념글만</button>
           <button class="chip" id="favOnly">★ 즐겨찾기</button>
           <span class="st" id="st"></span>
           <button class="btn" id="sync" title="새 글 가져오기">↻ 업데이트</button>
@@ -296,6 +312,8 @@ details a{color:var(--tx2)}
               <label>재갱신할 최근 일수</label><input type="number" data-cfg="refreshDays">
               <label>요청 간격(ms)</label><input type="number" data-cfg="delayMs">
               <label>전체 수집 최대 쪽수</label><input type="number" data-cfg="fullMaxPages">
+              <label>반짝임: 탭(쉼표로 구분)</label><input type="text" data-cfg="glowCats" style="width:220px">
+              <label>반짝임: 추천 N 이상도 (0=개념글만)</label><input type="number" data-cfg="glowRate">
             </div>
             <div class="row" style="flex-direction:column;align-items:stretch">
               <button class="btn" id="full">전체 수집 (이어서)</button>
@@ -352,6 +370,7 @@ function render() {
     .map(([v, l]) => `<button class="${ui.period === v ? "on" : ""}" data-period="${v}">${l}</button>`).join("");
   $("#group").classList.toggle("on", ui.group);
   $("#favOnly").classList.toggle("on", ui.favOnly);
+  $("#bestOnly").classList.toggle("on", ui.bestOnly);
   $("#sort").innerHTML = Object.entries(SORTS).map(([v, l]) => `<option value="${v}"${ui.sort === v ? " selected" : ""}>${l}</option>`).join("");
   paintStatus();
   const ws = parseQ(ui.q.trim()).any;
@@ -363,11 +382,11 @@ function render() {
   if (!rs.length) { L.innerHTML = `<div class="empty">결과가 없어요. 필터를 풀거나 다른 단어로 찾아보세요.</div>`; return; }
   const hot = ui.sort === "rate" ? "r" : ui.sort === "cm" ? "cm" : ui.sort === "view" ? "v" : "";
   L.innerHTML = `<div style="font-size:12px;color:var(--tx2);padding:2px 8px 6px">${rs.length.toLocaleString()}개</div>` + rs.slice(0, shown).map(g => `
-    <div class="it">
+    <div class="it${g.glow ? " glow" : ""}">
       <button class="fav${favs.has(g.id) ? " on" : ""}" data-fav="${g.id}">${favs.has(g.id) ? "★" : "☆"}</button>
       <a class="tt" href="${url(g.id)}" target="_blank" rel="noopener">${hl(g.t, ws)}</a>
       <div class="nums"><span class="${hot === "r" ? "hot" : ""}">추천 <b>${g.r}</b></span><span class="${hot === "cm" ? "hot" : ""}">댓글 <b>${g.cm}</b></span><span class="${hot === "v" ? "hot" : ""}">조회 <b>${g.v.toLocaleString()}</b></span></div>
-      <div class="mt">${g.pl ? `<span class="b pl">${esc(g.pl)}</span>` : ""}<span class="b">${esc(g.ty)}</span>${g.f.map(f => `<span>#${esc(f)}</span>`).join("")}<span>· ${esc(g.a.split("#")[0])}</span><span>· ${ago(g.ts)}</span></div>
+      <div class="mt">${g.best ? `<span class="b best">🏅 개념글</span>` : ""}${g.pl ? `<span class="b pl">${esc(g.pl)}</span>` : ""}<span class="b">${esc(g.ty)}</span>${g.f.map(f => `<span>#${esc(f)}</span>`).join("")}<span>· ${esc(g.a.split("#")[0])}</span><span>· ${ago(g.ts)}</span></div>
       ${g.ps.length > 1 ? `<details><summary>버전별 글 ${g.ps.length}개</summary><ol>${g.ps.map(p => `<li><a href="${url(p.id)}" target="_blank" rel="noopener">${hl(p.t, ws)}</a> · ${ago(Date.parse(p.d))} · 추천 ${p.r}</li>`).join("")}</ol></details>` : ""}
     </div>`).join("") + (rs.length > shown ? `<button class="btn more" data-act="more">더 보기 (${(rs.length - shown).toLocaleString()}개 남음)</button>` : "");
 }
@@ -387,13 +406,14 @@ $("#q").addEventListener("input", e => {
 $("#sort").onchange = e => { ui.sort = e.target.value; saveUi(); render(); };
 $("#group").onclick = () => { ui.group = !ui.group; saveUi(); render(); };
 $("#favOnly").onclick = () => { ui.favOnly = !ui.favOnly; saveUi(); render(); };
+$("#bestOnly").onclick = () => { ui.bestOnly = !ui.bestOnly; saveUi(); render(); };
 $("#sync").onclick = () => sync("auto");
 $("#menu").onclick = () => {
   const s = $("#settings"); s.hidden = !s.hidden;
   root.querySelectorAll("[data-cfg]").forEach(i => { i.value = cfg[i.dataset.cfg]; });
 };
 root.querySelectorAll("[data-cfg]").forEach(i => i.addEventListener("change", () => {
-  cfg[i.dataset.cfg] = Math.max(0, num(i.value)); save(K.cfg, cfg); schedule();
+  cfg[i.dataset.cfg] = i.type === "text" ? i.value.trim() : Math.max(0, num(i.value)); save(K.cfg, cfg); schedule(); markPage(); render();
 }));
 $("#full").onclick = () => sync("full");
 $("#stop").onclick = () => { stopReq = true; };
@@ -425,9 +445,28 @@ try { GM_registerMenuCommand("자료 검색 열기", open); GM_registerMenuComma
 
 /* ---------- 지금 보는 목록 페이지는 요청 없이 바로 반영 ---------- */
 if (/^\/b\/characterai\/?$/.test(location.pathname)) {
-  upsert(parseList(document.documentElement.outerHTML).list);
+  const here = parseList(document.documentElement.outerHTML).list;
+  if (new URLSearchParams(location.search).get("mode") === "best") here.forEach(p => { p.best = true; });
+  upsert(here);
   save(K.posts, posts);
 }
+
+/* ---------- 아카 목록 페이지에서도 해당 탭 개념글을 노란 테두리로 반짝 ---------- */
+const pageStyle = document.createElement("style");
+pageStyle.textContent = `.as-glow{outline:2px solid #f5c400!important;outline-offset:-2px;border-radius:6px;animation:asglow 1.6s ease-in-out infinite}
+@keyframes asglow{0%,100%{box-shadow:0 0 0 0 rgba(245,196,0,0)}50%{box-shadow:0 0 12px 2px rgba(245,196,0,.75)}}
+@media(prefers-reduced-motion:reduce){.as-glow{animation:none}}`;
+document.head.appendChild(pageStyle);
+function markPage() {
+  const set = glowSet();
+  document.querySelectorAll("a.vrow.column, div.vrow.column").forEach(r => {
+    const href = r.getAttribute("href") || r.querySelector("a[href*='/b/']")?.getAttribute("href") || "";
+    const id = num((href.match(/\/b\/[^/]+\/(\d+)/) || [])[1]);
+    const p = posts[id];
+    r.classList.toggle("as-glow", !!p && !r.classList.contains("notice") && glows(p, set));
+  });
+}
+markPage();
 
 /* ---------- 자동 업데이트 ---------- */
 let timer;
