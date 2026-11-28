@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         아카 AI채팅 자료 검색기
 // @namespace    arca-search
-// @version      1.0.0
+// @version      1.0.1
 // @description  arca.live/b/characterai 글 목록을 직접 모아서 분류·검색·정렬(추천/댓글/조회/최신)하고, 들어올 때마다 새 글을 자동으로 반영합니다.
 // @match        https://arca.live/b/characterai*
 // @run-at       document-idle
@@ -209,6 +209,12 @@ const host = document.createElement("div");
 host.id = "arca-search-host";
 document.documentElement.appendChild(host);
 const root = host.attachShadow({ mode: "open" });
+// 아카 단축키 핸들러가 검색창 입력을 가로채지 않도록, 우리 UI 안의 키 이벤트는 밖으로 안 내보냄
+const isOurs = e => e.composedPath().includes(host);
+for (const ev of ["keydown", "keyup", "keypress", "input", "compositionstart", "compositionend", "beforeinput"]) {
+  host.addEventListener(ev, e => { if (!(e.altKey && e.code === "KeyS") && e.key !== "Escape") e.stopPropagation(); });
+  window.addEventListener(ev, e => { if (isOurs(e) && !(e.altKey && e.code === "KeyS") && e.key !== "Escape") e.stopImmediatePropagation(); }, true);
+}
 root.innerHTML = `
 <style>
 :host{all:initial}
