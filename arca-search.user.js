@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         아카 AI채팅 자료 검색기
 // @namespace    arca-search
-// @version      1.8.0
+// @version      2.0.0
 // @description  arca.live/b/characterai 글 목록을 직접 모아서 분류·검색·정렬(추천/댓글/조회/최신)하고, 들어올 때마다 새 글을 자동으로 반영합니다.
 // @match        https://arca.live/b/characterai*
 // @run-at       document-idle
@@ -9,6 +9,11 @@
 // @grant        GM_setValue
 // @grant        GM_deleteValue
 // @grant        GM_registerMenuCommand
+// @grant        GM_xmlhttpRequest
+// @connect      api.voyageai.com
+// @connect      openrouter.ai
+// @connect      api.typesafe.ai
+// @connect      *
 // @require      https://raw.githubusercontent.com/Pyser08/arca-search/31623c1d2a53f4980ec4471f852edb443a9ab03b/seed.js
 // @noframes
 // @homepageURL  https://github.com/Pyser08/arca-search
@@ -44,7 +49,7 @@ if (!cfg.mig17) { if (cfg.refreshDays >= 7) cfg.refreshDays = 1; cfg.glowCats = 
 let posts = load(K.posts, {});          // id -> post
 let meta = load(K.meta, { last: 0, fullPage: 0, fullDone: false });
 let favs = new Set(load(K.fav, []));
-const ui = Object.assign({ q: "", sort: "new", period: "all", ty: "", pl: "", group: true, favOnly: false, bestOnly: false, dlOnly: false, resOnly: true, theme: "auto" }, load(K.ui, {}));
+const ui = Object.assign({ q: "", sort: "new", period: "all", ty: "", pl: "", feat: "", smode: "kw", view: "card", group: true, favOnly: false, bestOnly: false, dlOnly: false, resOnly: true, theme: "auto" }, load(K.ui, {}));
 const saveUi = () => save(K.ui, ui);
 
 /* ============================== 분류 규칙 ============================== */
@@ -275,15 +280,17 @@ async function sync(mode) {   // mode: "auto" | "full"
 
 /* ============================== 검색·정렬 ============================== */
 const DAY = 864e5;
-const PERIODS = { all: 0, w: 7, m: 30, q: 90, y: 365 };
-const SORTS = { new: "최신순", rate: "추천순", cm: "댓글순", view: "조회순", rel: "관련도순" };
+const PERIODS = { all: 0, w: 7, m: 30, q: 90, h: 180, y: 365, v3: -1 };   // v3 = 플러그인 API v3 이후
+const V3_TS = Date.parse("2026-01-06");
+const SORTS = { rel: "관련도순", new: "최신순", rate: "추천순", cm: "댓글순", view: "조회순", posts: "글 많은 순" };
 const normCat = s => String(s || "").replace(/[\s·・ㆍ\/]+/g, "").toLowerCase();   // "에셋·모듈봇" = "에셋/모듈봇"
 const glowSet = () => new Set(String(cfg.glowCats).split(",").map(normCat).filter(Boolean));
-// 기본 데이터 글은 추천이 시리즈 합계라 글 수(sn)로 나눠서 판단
 const resSet = () => new Set(String(cfg.resCats).split(",").map(normCat).filter(Boolean));
 let _rs; const isRes = p => !!p.sg || (_rs || (_rs = resSet())).has(normCat(p.c));   // 기본 데이터 자료(sg)는 항상 자료
+// 기본 데이터 글은 추천이 시리즈 합계라 글 수(sn)로 나눠서 판단
 const isBest = p => !!p.best || (cfg.bestRate > 0 && p.r / (p.sn || 1) >= cfg.bestRate);
 const glows = (p, set = glowSet()) => set.has(normCat(p.c)) && (isBest(p) || (cfg.glowRate > 0 && p.r >= cfg.glowRate));
+const VER_RE = /(?:^|[^\d.])v?(\d+(?:\.\d+){1,3})(?![\d.])/i;
 let _gc = null, _gk = "";
 function groups() {   // 데이터가 안 바뀌었으면 캐시 사용 (글 1만 개 이상이라 매번 묶으면 느림)
   const k = `${Object.keys(posts).length}|${ui.group}|${bodies.size}|${meta.last}|${dataVer}`;
@@ -300,45 +307,344 @@ function groupsRaw() {
   }
   for (const g of map.values()) {
     g.ps.sort((a, b) => b.id - a.id);
-    const top = g.ps[0];
+    const top = g.ps[0], old = g.ps[g.ps.length - 1];
     Object.assign(g, {
-      id: top.id, t: top.t, a: top.a, c: top.c, ty: top.ty, pl: top.pl,
+      id: top.id, t: top.t, a: top.a, c: top.c, ty: top.ty, pl: top.pl, sk: seriesKey(top),
       f: [...new Set(g.ps.flatMap(p => p.f))],
       best: g.ps.some(isBest), res: g.ps.some(isRes), glow: g.ps.some(p => glows(p)),
       d: top.d, ts: Date.parse(top.d) || 0,
       r: g.ps.reduce((s, p) => s + p.r, 0), cm: g.ps.reduce((s, p) => s + p.cm, 0), v: g.ps.reduce((s, p) => s + p.v, 0),
+      first: g.ps.length > 1 && !old.tu && old.t !== top.t ? old.t : "", firstId: old.id,
+      vers: [...g.ps].reverse().map(p => !p.tu && (p.t.match(VER_RE) || [])[1]).filter(Boolean).filter((v, i, a) => v !== a[i - 1]),
     });
     g.dl = [...new Set(g.ps.flatMap(p => p.dl || []))]; g.gone = g.ps.every(p => p.gone);
     g.body = bodies.get(top.id) || bodies.get(g.ps.find(p => bodies.has(p.id))?.id) || "";
     g.hay = (g.ps.map(p => p.t + " " + (bodies.get(p.id) || "")).join(" ") + ` ${g.a} ${g.c} ${g.ty} ${g.pl} ${g.f.join(" ")}`).toLowerCase();
+    g.hayc = g.hay.replace(/\s+/g, "");
   }
   return [...map.values()];
 }
-function parseQ(q) {
-  const P = { must: [], not: [], any: [] };
-  for (const m of q.toLowerCase().matchAll(/(-?)"([^"]+)"|(-?)(\S+)/g)) {
-    const neg = m[1] || m[3], w = m[2] || m[4];
-    (neg ? P.not : P.any).push(w);
+
+/* ---------- 검색 문법 (원래 검색기와 같음) ---------- */
+// 띄어쓰기=하나라도 · "구문" · -빼기 · +필수 · A OR B / A|B · 종류: 플랫폼: 기능: · after: before:
+const FIELD = { "종류": "ftype", "type": "ftype", "플랫폼": "fplat", "platform": "fplat", "기능": "ffeat", "feature": "ffeat", "tag": "ffeat", "태그": "ffeat",
+  "after": "after", "이후": "after", "since": "after", "before": "before", "이전": "before" };
+function normDate(s) {
+  const m = String(s).match(/^(\d{4})(?:[-.\/](\d{1,2}))?(?:[-.\/](\d{1,2}))?$/);
+  return m ? `${m[1]}-${(m[2] || "01").padStart(2, "0")}-${(m[3] || "01").padStart(2, "0")}` : "";
+}
+const pcache = new Map();
+function parseQuery(q) {
+  if (pcache.has(q)) return pcache.get(q);
+  const P = { should: [], must: [], not: [], or: [], ftype: [], fplat: [], ffeat: [], after: "", before: "", toks: [], semText: "", ops: false, bad: [] };
+  const raw = [], re = /([+-]?)(?:([^\s:"+-][^\s:"]*):)?(?:"([^"]*)"?|([^\s"]+))/g;
+  let m;
+  while ((m = re.exec(q))) {
+    if (!m[0]) { re.lastIndex++; continue; }
+    let key = (m[2] || "").toLowerCase(), val = m[3] !== undefined ? m[3] : (m[4] || ""), phrase = m[3] !== undefined;
+    if (key && !FIELD[key]) { val = m[2] + ":" + val; key = ""; }
+    raw.push({ sign: m[1], key, val, phrase });
   }
+  const items = [];
+  for (const t of raw) {
+    if (!t.sign && !t.key && !t.phrase && (t.val === "OR" || t.val === "|")) { if (items.length) items[items.length - 1].orNext = true; continue; }
+    if (!t.key && !t.phrase && t.val.includes("|") && t.val.length > 1) {
+      const parts = t.val.split("|").filter(Boolean);
+      parts.forEach((p, k) => items.push({ sign: k ? "" : t.sign, key: "", val: p, phrase: false, orNext: k < parts.length - 1 }));
+      continue;
+    }
+    items.push({ ...t, orNext: false });
+  }
+  let group = null;
+  for (const it of items) {
+    const v = it.val.toLowerCase().trim();
+    if (it.key) {
+      const f = FIELD[it.key];
+      if (f === "after" || f === "before") { const d = normDate(it.val); if (d) P[f] = d; else P.bad.push(it.key + ":" + it.val); }
+      else if (v) P[f].push(v);
+      P.ops = true; group = null; continue;
+    }
+    if (!v || /^[-+|]+$/.test(v)) continue;
+    const term = { t: v, exact: it.phrase };
+    if (group) { group.push(term); if (!it.orNext) { P.or.push(group); group = null; } continue; }
+    if (it.orNext && it.sign !== "-") { group = [term]; continue; }
+    if (it.sign === "-") P.not.push(term);
+    else if (it.sign === "+" || it.phrase) P.must.push(term);
+    else P.should.push(term);
+  }
+  if (group) { if (group.length > 1) P.or.push(group); else P.should.push(group[0]); }
+  if (P.must.length || P.not.length || P.or.length) P.ops = true;
+  P.toks = [...new Set([...P.should, ...P.must, ...P.or.flat()].map(x => x.t))];
+  P.semText = [...P.should, ...P.must, ...P.or.flat()].map(x => x.t).join(" ");
+  P.any = P.toks;   // 하이라이트용
+  pcache.set(q, P);
   return P;
 }
-function results(over) {
-  const U = over ? Object.assign({}, ui, over) : ui;   // over: 특정 필터만 빼고 계산할 때
-  const P = parseQ(U.q.trim());
-  const since = PERIODS[U.period] ? Date.now() - PERIODS[U.period] * DAY : 0;
-  let gs = groups().filter(g =>
-    (!since || g.ts >= since) && (!U.ty || g.ty === U.ty) && (!U.pl || g.pl === U.pl) &&
-    (!U.favOnly || favs.has(g.id)) && (!U.bestOnly || g.best) && (!U.dlOnly || g.dl.length) && (!U.resOnly || g.res) && !P.not.some(w => g.hay.includes(w)));
-  if (P.any.length) {
-    gs = gs.map(g => {
-      let s = 0;
-      for (const w of P.any) { if (g.t.toLowerCase().includes(w)) s += 3; else if (g.hay.includes(w)) s += 1; else if (g.hay.replace(/\s/g, "").includes(w)) s += .5; }
-      g.score = s; return g;
-    }).filter(g => g.score > 0);
+const parseQ = parseQuery;
+const hasTerm = (g, x) => {
+  if (x.exact) return g.hay.includes(x.t);
+  if (g.hay.includes(x.t)) return true;
+  const c = x.t.replace(/\s+/g, "");
+  return c.length >= 2 && g.hayc.includes(c);
+};
+function opOk(g, P) {
+  for (const x of P.must) if (!hasTerm(g, x)) return false;
+  for (const x of P.not) if (hasTerm(g, x)) return false;
+  for (const grp of P.or) if (!grp.some(x => hasTerm(g, x))) return false;
+  if (P.ftype.length && !P.ftype.some(v => g.ty.toLowerCase().includes(v))) return false;
+  if (P.fplat.length && !P.fplat.some(v => g.pl.toLowerCase().includes(v))) return false;
+  if (P.ffeat.length && !P.ffeat.some(v => g.f.some(f => f.toLowerCase().includes(v)))) return false;
+  const d = (g.d || "").slice(0, 10);
+  if (P.after && d && d < P.after) return false;
+  if (P.before && d && d > P.before) return false;
+  return true;
+}
+function kwScore(g, toks) {
+  let s = 0;
+  const tl = g.t.toLowerCase();
+  for (const w of toks) {
+    if (tl.includes(w)) s += 3; else if (g.hay.includes(w)) s += 1;
+    else { const c = w.replace(/\s+/g, ""); if (c.length >= 2 && g.hayc.includes(c)) s += .5; }
   }
-  const by = { new: g => g.ts, rate: g => g.r, cm: g => g.cm, view: g => g.v, rel: g => (g.score || 0) * 1e3 + Math.log1p(g.r) };
-  const f = by[U.sort] || by.new;
+  return s;
+}
+
+/* ---------- 검색 상태 (의미·AI·비슷한 자료) ---------- */
+const S = { emb: new Map(), embModel: "", semScores: null, semFor: "", order: null, jev: null, override: null, simTo: null, aiMsg: "" };
+const relAvailable = q => !!(parseQuery(q).toks.length || (S.semScores && S.semFor === q) || S.simTo || (S.order && S.order.q === q));
+function results(over) {
+  const U = over ? Object.assign({}, ui, over) : ui;   // over: 특정 필터만 빼고 계산할 때 (칩 개수용)
+  const q = U.q.trim(), P = parseQuery(q);
+  const per = PERIODS[U.period] || 0;
+  const since = per === -1 ? V3_TS : per ? Date.now() - per * DAY : 0;
+  const base = g => (!since || g.ts >= since) && (!U.ty || g.ty === U.ty) && (!U.pl || g.pl === U.pl) && (!U.feat || g.f.includes(U.feat)) &&
+    (!U.favOnly || favs.has(g.id)) && (!U.bestOnly || g.best) && (!U.dlOnly || g.dl.length) && (!U.resOnly || g.res);
+  let gs;
+  if (S.simTo && S.emb.has(S.simTo)) {          // 비슷한 자료: 임베딩 가까운 순
+    const v = S.emb.get(S.simTo);
+    gs = groups().filter(g => S.emb.has(g.sk) && base(g));
+    for (const g of gs) g.score = g.sk === S.simTo ? 2 : dot(S.emb.get(g.sk), v);
+    return gs.sort((a, b) => b.score - a.score).slice(0, 150);
+  }
+  const toks = S.override?.q === q ? S.override.toks : P.toks;
+  gs = groups().filter(g => base(g) && opOk(g, P));
+  for (const g of gs) g.score = toks.length ? kwScore(g, toks) : 0;
+  if (q && S.semScores && S.semFor === q) {     // 하이브리드: 키워드 순위 + 의미 순위 (RRF)
+    const kwR = new Map(gs.filter(g => g.score > 0).sort((a, b) => b.score - a.score).map((g, i) => [g, i]));
+    const semR = new Map(gs.filter(g => S.semScores.has(g.sk)).sort((a, b) => S.semScores.get(b.sk) - S.semScores.get(a.sk)).map((g, i) => [g, i]));
+    gs = gs.filter(g => kwR.has(g) || (semR.has(g) && semR.get(g) < 300));
+    for (const g of gs) g.score = (kwR.has(g) ? 1 / (60 + kwR.get(g)) : 0) + (semR.has(g) ? 1 / (60 + semR.get(g)) : 0);
+  } else if (toks.length) gs = gs.filter(g => g.score > 0);
+  if (q && S.order && S.order.q === q) for (const g of gs) if (S.order.map.has(g.sk)) g.score = 1000 - S.order.map.get(g.sk);   // 재정렬·AI 순서
+  const sort = U.sort === "rel" && !relAvailable(q) ? "new" : U.sort;
+  const by = { new: g => g.ts, rate: g => g.r, cm: g => g.cm, view: g => g.v, posts: g => g.ps.length, rel: g => (g.score || 0) * 1e3 + Math.log1p(g.r) * (S.order?.q === q || S.semFor === q ? 0 : 1) };
+  const f = by[sort] || by.new;
   return gs.sort((a, b) => f(b) - f(a) || b.ts - a.ts);
+}
+const dot = (a, b) => { let d = 0; for (let k = 0; k < a.length; k++) d += a[k] * b[k]; return d; };
+
+/* ---------- 외부 API (Voyage 임베딩·재정렬, Jev) — GM_xmlhttpRequest 로 CORS 우회 ---------- */
+const ai = Object.assign({ vmodel: "voyage-4-large", rerank: false, jprov: "openrouter", jmodel: "", jurl: "", remember: false, embAll: false }, load("ai_v1", {}));
+const keys = Object.assign({ v: "", j: "" }, ai.remember ? load("keys_v1", {}) : {});
+const saveAi = () => { save("ai_v1", ai); if (ai.remember) save("keys_v1", keys); else GM_deleteValue("keys_v1"); };
+function gmJSON(url, body, key) {
+  return new Promise((res, rej) => GM_xmlhttpRequest({
+    method: "POST", url, data: JSON.stringify(body), timeout: 120000,
+    headers: { "content-type": "application/json", authorization: "Bearer " + key },
+    onload: r => { let j = {}; try { j = JSON.parse(r.responseText); } catch {} r.status >= 200 && r.status < 300 ? res(j) : rej(new Error(`HTTP ${r.status}: ${j.detail || j.error?.message || j.message || r.responseText.slice(0, 160)}`)); },
+    onerror: () => rej(new Error("연결 실패 (네트워크 또는 주소 확인)")), ontimeout: () => rej(new Error("시간 초과")),
+  }));
+}
+const voyage = (path, body) => { if (!keys.v) throw new Error("⚙ 설정에서 Voyage 키를 먼저 넣어주세요."); return gmJSON("https://api.voyageai.com/v1/" + path, body, keys.v).catch(e => { throw new Error("Voyage " + e.message); }); };
+const JEV_URL = { openrouter: "https://openrouter.ai/api/alpha/decisions", typesafe: "https://api.typesafe.ai/v1/systemone" };
+const JEV_DEFAULT_MODEL = { openrouter: "~typesafe/jev-latest", typesafe: "jev-latest", custom: "jev-latest" };
+async function jev(stateText, questions) {
+  const url = ai.jprov === "custom" ? ai.jurl.trim() : JEV_URL[ai.jprov];
+  if (!url) throw new Error("Jev 주소를 입력하세요.");
+  if (!keys.j) throw new Error("⚙ 설정에서 Jev 키를 먼저 넣어주세요.");
+  const j = await gmJSON(url, { model: ai.jmodel.trim() || JEV_DEFAULT_MODEL[ai.jprov], state: stateText, questions }, keys.j).catch(e => { throw new Error("Jev " + e.message); });
+  if (!j.answers) throw new Error("Jev 응답에 answers가 없어요: " + JSON.stringify(j).slice(0, 200));
+  return j.answers;
+}
+const normv = v => { let n = 0; for (const x of v) n += x * x; n = Math.sqrt(n) || 1; return Float32Array.from(v, x => x / n); };
+const docText = g => [...new Set([g.t, g.first, ...g.ps.slice(1, 5).filter(p => !p.tu).map(p => p.t)].filter(Boolean))].join(" / ")
+  + ` [${g.ty} · ${g.pl || "기타"}${g.f.length ? " · " + g.f.join(" ") : ""}]` + (g.body ? " " + g.body.slice(0, 300).replace(/\s+/g, " ") : "");
+
+/* ---------- 임베딩 저장소 (IndexedDB, 모델별) ---------- */
+function edb() {
+  return edb.p || (edb.p = new Promise((res, rej) => {
+    const r = indexedDB.open("arca-search-emb", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("e");
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  }));
+}
+async function embLoad() {
+  S.emb = new Map(); S.embModel = ai.vmodel;
+  try {
+    const d = await edb(), pre = ai.vmodel + "\u0001";
+    await new Promise(r => {
+      const q = d.transaction("e").objectStore("e").openCursor(IDBKeyRange.bound(pre, pre + "￿"));
+      q.onsuccess = () => { const c = q.result; if (!c) return r(); S.emb.set(c.key.slice(pre.length), c.value); c.continue(); };
+      q.onerror = r;
+    });
+  } catch {}
+}
+async function embPut(entries) {
+  try {
+    const d = await edb();
+    await new Promise(r => { const t = d.transaction("e", "readwrite"), st = t.objectStore("e"); for (const [k, v] of entries) st.put(v, ai.vmodel + "\u0001" + k); t.oncomplete = t.onerror = r; });
+  } catch {}
+}
+async function embClear() {
+  try { const d = await edb(); await new Promise(r => { const t = d.transaction("e", "readwrite"); t.objectStore("e").clear(); t.oncomplete = t.onerror = r; }); } catch {}
+  S.emb = new Map(); S.semScores = null;
+}
+let embBusy = false;
+async function embBuild() {   // 아직 임베딩 없는 자료만 (기본: 자료 탭 글만)
+  if (embBusy) return; embBusy = true;
+  try {
+    if (S.embModel !== ai.vmodel) await embLoad();
+    const todo = [...new Map(groups().filter(g => (ai.embAll || g.res) && !S.emb.has(g.sk)).map(g => [g.sk, g])).values()];
+    for (let i = 0; i < todo.length; i += 128) {
+      const part = todo.slice(i, i + 128);
+      embMsg(`임베딩 만드는 중… ${Math.min(i + 128, todo.length)}/${todo.length}`);
+      const j = await voyage("embeddings", { model: ai.vmodel, input: part.map(docText), input_type: "document", output_dimension: 512 });
+      const ent = j.data.map((d, k) => [part[d.index ?? k].sk, normv(d.embedding)]);
+      ent.forEach(([k, v]) => S.emb.set(k, v));
+      await embPut(ent);
+    }
+    embMsg(todo.length ? `완료 · ${todo.length}개 새로 만듦` : "새로 만들 자료가 없어요 (이미 다 있음)");
+  } catch (e) { embMsg("⚠ " + e.message, true); }
+  embBusy = false; render();
+}
+function embExport() {
+  const ks = [...S.emb.keys()], bin = new Int8Array(ks.length * 512);
+  ks.forEach((k, i) => { const v = S.emb.get(k); for (let d = 0; d < 512; d++) bin[i * 512 + d] = Math.max(-127, Math.min(127, Math.round(v[d] * 127 * 8))); });
+  let s = ""; const u = new Uint8Array(bin.buffer); for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode(...u.subarray(i, i + 8192));
+  const blob = new Blob([JSON.stringify({ model: ai.vmodel, dim: 512, scale: 127 * 8, keys: ks, data: btoa(s) })], { type: "application/json" });
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `arca-emb-${ai.vmodel}-${ks.length}.json`; a.click();
+}
+async function embImport(file) {
+  try {
+    const J = JSON.parse(await file.text());
+    const raw = atob(J.data), u = new Int8Array(raw.length); for (let i = 0; i < raw.length; i++) u[i] = (raw.charCodeAt(i) << 24) >> 24;
+    ai.vmodel = J.model; saveAi(); await embLoad();
+    const ent = J.keys.map((k, i) => [k, normv(Array.from(u.subarray(i * 512, i * 512 + 512), x => x / J.scale))]);
+    ent.forEach(([k, v]) => S.emb.set(k, v)); await embPut(ent);
+    embMsg(`가져오기 완료 · ${ent.length}개 (${J.model})`); render();
+  } catch (e) { embMsg("⚠ 가져오기 실패: " + e.message, true); }
+}
+const qCache = new Map();
+async function queryVec(text) {
+  const k = ai.vmodel + "|" + text;
+  if (!qCache.has(k)) { const j = await voyage("embeddings", { model: ai.vmodel, input: [text], input_type: "query", output_dimension: 512 }); qCache.set(k, normv(j.data[0].embedding)); }
+  return qCache.get(k);
+}
+let seq = 0;
+async function semantic(quiet) {   // quiet: AI 검색 중간 단계일 때 안내 생략
+  const q = ui.q.trim(), text = S.override?.q === q ? S.override.sem : parseQuery(q).semText;
+  const say = m => { if (!quiet) aiOut(m); return false; };
+  if (!q) return say(`검색어를 입력하세요.`);
+  if (!text) return say(`의미 검색할 단어가 없어요. (필터·빼기만 있으면 키워드 결과 그대로예요)`);
+  if (!S.emb.size) return say(`아직 임베딩이 없어요. ⚙ 설정 → <b>의미 검색 준비</b>를 눌러 주세요.`);
+  if (!keys.v) return say(`의미 검색은 검색어를 Voyage로 바꿔야 해서 <b>Voyage 키</b>가 필요해요 (⚙ 설정).`);
+  const my = ++seq;
+  try {
+    if (!quiet) aiOut("의미 검색 중…");
+    const v = await queryVec(text);
+    if (my !== seq) return false;
+    const m = new Map(); for (const [k, e] of S.emb) m.set(k, dot(e, v));
+    S.semScores = m; S.semFor = q;
+    if (!(S.override?.q === q)) S.order = null;
+    if (ai.rerank && !(S.override?.q === q)) {
+      const top = results().slice(0, 60);
+      if (top.length) {
+        const j = await voyage("rerank", { model: "rerank-2.5", query: text, documents: top.map(docText), top_k: top.length });
+        if (my !== seq) return false;
+        S.order = { q, map: new Map(j.data.map((d, i) => [top[d.index].sk, i])) };
+      }
+    }
+    if (!quiet) aiOut(`<b>의미 검색</b> · 뜻이 비슷한 자료까지 ${ai.rerank ? "(재정렬 적용)" : ""}`);
+    shown = cfg.pageSize; render();
+    return true;
+  } catch (e) { say(`⚠ ${esc(e.message)}`); return false; }
+}
+
+/* ---------- AI 검색 (Jev): 문장 → 분류 고르기 → 검색 → 후보 순서 매기기 ---------- */
+const ANY = "상관없음";
+const DESC = {
+  "Risu": "RisuAI(리스)용 자료", "Risu 포크": "포켓리스·로컬리스 등 리스 포크 클라이언트용", "NAI": "NovelAI 이미지 생성(그림체 등)", "실리": "SillyTavern용",
+  "SD": "Stable Diffusion/ComfyUI", "플러그인": "리스 플러그인(.js)", "모듈": "리스 모듈(.risum), 상태창 등", "정규식": "정규식 스크립트",
+  "로어북": "로어북", "프리셋": "모델/프롬프트 프리셋, 탈옥", "프롬프트/지침": "프롬프트·지시문", "CSS/테마": "화면 꾸미기 CSS·테마",
+  "그림체/이미지 프롬프트": "이미지 생성용 그림체·태그", "에셋/이미지": "캐릭터 이미지·에셋 파일", "봇/DLC": "캐릭터 봇, 봇 확장 DLC",
+  "툴/앱/사이트": "별도 프로그램·웹사이트·확장 프로그램", "가이드/팁": "설명·강좌", "Risu 포크(클라이언트)": "포크 클라이언트 프로그램 자체",
+};
+const STOP = new Set("찾아줘 찾아 줘 추천 추천해줘 알려줘 있어 있나 있음 좀 그 거 것 같은 좋은 쓸 쓸만한 할 하는 해주는 되는 수 있는 나 내가 어떤 뭐 뭔가 혹시 그런 이런 저런 자료 만한".split(" "));
+const sentenceKeywords = q => [...new Set(q.toLowerCase().replace(/[?!.,~]/g, " ").split(/\s+/)
+  .map(w => w.replace(/(에서|으로|해줘|하는|해주는|이랑|랑|을|를|이|가|은|는|에|로|도|만|의)$/, "")).filter(w => w.length >= 2 && !STOP.has(w)))];
+function choiceQ(instructions, values) {
+  const criteria = { [ANY]: "요청에서 특정하지 않았거나 확실하지 않음" };
+  for (const v of values) if (v && v !== "기타") criteria[v] = DESC[v] || null;
+  return { type: "choice", instructions, criteria };
+}
+const pct = p => { const v = (p || 0) * 100; return (v > 0 && v < 1 ? "<1" : Math.round(v)) + "%"; };
+let aiSeq = 0;
+async function aiSearch() {
+  const q = ui.q.trim();
+  if (!q) return aiOut(`찾고 싶은 걸 문장으로 입력하세요. 예: "리스에서 쓸 장기기억 플러그인 추천"`);
+  const P = parseQuery(q), sent = P.semText;
+  if (!sent) { aiOut(`문장 없이 연산자·필터만 있어서 키워드 결과 그대로예요.`); return render(); }
+  const kws = sentenceKeywords(sent);
+  const ov = S.override = { q, toks: kws.length ? kws : P.toks, sem: sent };
+  const my = ++aiSeq, stale = () => my !== aiSeq || S.override !== ov || ui.q.trim() !== q;
+  S.order = null; S.jev = null; shown = cfg.pageSize;
+  const ALL_PLAT = PLATS.map(p => p[0]), ALL_TYPE = TYPES.map(t => t[0]), ALL_FEAT = FEATS.map(f => f[0]);
+  if (!keys.j) {
+    render();
+    const semOk = S.emb.size && keys.v ? await semantic(true) : false;
+    if (stale()) return;
+    return aiOut(`AI 검색은 <b>Jev 키</b>가 필요해요 (⚙ 설정). 지금은 문장에서 뽑은 검색어(<b>${esc(ov.toks.join(", "))}</b>)${semOk ? "와 의미 검색" : ""}으로만 찾았어요.`);
+  }
+  aiOut(`1/3 Jev가 문장 해석 중…`);
+  try {
+    const a = await jev(sent, {
+      platform: choiceQ("이 검색 요청이 찾는 자료는 어느 플랫폼용인가? 사용자가 말하거나 강하게 암시한 경우만 고르고, 아니면 상관없음.", ALL_PLAT),
+      type: choiceQ("이 검색 요청이 찾는 자료의 종류는? 사용자가 말하거나 강하게 암시한 경우만 고르고, 아니면 상관없음.", ALL_TYPE),
+      feature: choiceQ("이 검색 요청이 원하는 핵심 기능은? 해당하는 게 없으면 상관없음.", ALL_FEAT),
+      date: { type: "choice", instructions: "요청이 원하는 자료 시기는?", criteria: { [ANY]: "시기 언급 없음", v3: "최신 플러그인(플러그인 API v3, 2026년 이후)을 원함", q: "최근 3개월 자료를 원함", h: "최근 6개월 자료를 원함" } },
+    });
+    if (stale()) return;
+    const pick = (ans, allowed) => { if (!ans || !ans.choice || ans.choice === ANY) return ""; const p = ans.probabilities?.[ans.choice] ?? ans.confidence ?? 0; return p >= .5 && allowed.includes(ans.choice) ? ans.choice : ""; };
+    ui.pl = pick(a.platform, ALL_PLAT); ui.ty = pick(a.type, ALL_TYPE); ui.feat = pick(a.feature, ALL_FEAT); ui.period = pick(a.date, ["v3", "q", "h"]) || "all";
+    const why = ["platform", "type", "feature", "date"].map(k => a[k]?.choice && a[k].choice !== ANY ? `${k === "date" ? PERIOD_L[a[k].choice] || a[k].choice : a[k].choice} ${pct(a[k].probabilities?.[a[k].choice])}` : "").filter(Boolean).join(" · ");
+    render();
+    aiOut(`2/3 ${S.emb.size && keys.v ? "키워드 + 의미 검색 중…" : "키워드로 찾는 중… (임베딩이 없어서 의미 검색은 건너뜀)"}`);
+    if (S.emb.size && keys.v) await semantic(true);
+    if (stale()) return;
+    let cand = results();
+    if (cand.length < 3 && (ui.ty || ui.feat)) { ui.ty = ""; ui.feat = ""; cand = results(); }
+    const top = cand.slice(0, 120);
+    if (!top.length) return aiOut(`맞는 자료를 못 찾았어요. 다르게 표현해 보세요. <small>Jev 판단: ${esc(why)}</small>`);
+    aiOut(`3/3 Jev가 후보 ${top.length}개를 순서 매기는 중…`);
+    const criteria = { "없음": "후보 중 요청에 맞는 자료가 없음" };
+    top.forEach(g => { criteria["#" + g.id] = `${g.t}${g.first ? " / 첫 글: " + g.first : ""} [${g.ty} · ${g.pl || "기타"}${g.f.length ? " · " + g.f.join(" ") : ""}]`; });
+    const b = await jev(sent, { best: { type: "choice", instructions: "사용자의 검색 요청에 가장 잘 맞는 자료는? 제목과 분류만 보고 판단.", criteria } });
+    if (stale()) return;
+    const probs = b.best?.probabilities || {};
+    const order = top.map((g, i) => ({ g, i, p: probs["#" + g.id] || 0 })).sort((x, y) => (y.p - x.p) || (x.i - y.i));
+    S.order = { q, map: new Map(order.map((x, i) => [x.g.sk, i])) };
+    S.jev = { q, map: new Map(order.map(x => [x.g.sk, x.p])) };
+    ui.sort = "rel"; shown = cfg.pageSize; saveUi(); render(); $("#list").scrollTop = 0;
+    const none = probs["없음"] || 0;
+    aiOut(`<b>AI 검색</b> · 후보 ${top.length}개를 Jev 확률순으로 정렬 (카드의 % = Jev가 고른 확률)${none >= .3 ? ` · <span class="err">"맞는 자료 없음" ${pct(none)}</span>` : ""}<br><small>Jev 판단: ${esc(why || "-")} · 검색어: ${esc(ov.toks.join(", "))}</small>`);
+  } catch (e) { if (!stale()) aiOut(`⚠ ${esc(e.message)}`); }
+}
+async function runSearch(mode) {
+  ui.smode = mode; saveUi();
+  aiSeq++; S.simTo = null; shown = cfg.pageSize;
+  if (mode === "kw") { S.override = null; S.semFor = ""; S.order = null; S.jev = null; aiOut(""); render(); }
+  else if (mode === "sem") { S.override = null; S.order = null; S.jev = null; render(); await semantic(false); }
+  else await aiSearch();
 }
 
 /* ============================== UI ============================== */
@@ -362,7 +668,7 @@ button{cursor:pointer}
 [hidden]{display:none!important}
 .fab{position:fixed;right:16px;bottom:16px;z-index:2147483646;background:var(--ac);color:#fff;border:0;border-radius:999px;padding:11px 18px;box-shadow:0 4px 14px rgba(0,0,0,.25);font-weight:600}
 .ov{position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.4);display:flex;justify-content:center;align-items:center}
-.pn{background:var(--bg);width:min(860px,100%);height:min(94vh,100%);border-radius:16px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 10px 40px rgba(0,0,0,.3)}
+.pn{position:relative;background:var(--bg);width:min(860px,100%);height:min(94vh,100%);border-radius:16px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 10px 40px rgba(0,0,0,.3)}
 @media(max-width:700px){.pn{height:100%;border-radius:0}}
 
 /* 상단 */
@@ -443,19 +749,77 @@ mark{background:var(--hl);color:inherit;border-radius:2px;padding:0 1px}
 .fb:hover{background:var(--sf2)}
 
 /* 설정 */
-.set{padding:6px 14px 20px}
+.set{padding:6px 14px 20px;max-width:760px;margin:0 auto}
 .set h3{font-size:13px;color:var(--tx2);margin:18px 0 8px;font-weight:600}
 .sg{background:var(--sf);border:1px solid var(--bd);border-radius:12px;overflow:hidden}
 .si{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-bottom:1px solid var(--bd);font-size:13.5px}
 .si:last-child{border-bottom:0}
 .si small{display:block;color:var(--tx3);font-size:11.5px}
 .si input[type=number]{width:80px;padding:5px 8px;border:1px solid var(--bd);border-radius:8px;background:var(--bg);text-align:right}
-.si input[type=text]{width:100%;padding:6px 8px;border:1px solid var(--bd);border-radius:8px;background:var(--bg);margin-top:6px}
+.si input[type=text],.si input[type=password]{width:100%;padding:6px 8px;border:1px solid var(--bd);border-radius:8px;background:var(--bg);margin-top:6px}
 .si.col{display:block}
 .sa{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .sa .btn{font-size:13px}
 .btn.dng{color:#c0392b}
 textarea{width:100%;height:200px;margin-top:8px;font:11px monospace;border:1px solid var(--bd);border-radius:8px;background:var(--sf);color:var(--tx);padding:8px}
+
+/* 검색 방식 · 도움말 */
+.sm3{display:inline-flex;border:1px solid var(--bd);border-radius:10px;overflow:hidden;flex:none;background:var(--sf)}
+.sm3 button{border:0;background:transparent;padding:7px 12px;font-size:13px;color:var(--tx2)}
+.sm3 button+button{border-left:1px solid var(--bd)}
+.sm3 button.on{background:var(--acb);color:var(--ac);font-weight:600}
+@media(max-width:700px){.sr{flex-wrap:wrap;gap:6px}.qw{flex:1 1 0;min-width:0}.ib{padding:4px 6px}.sm3{order:3;width:100%}.sm3 button{flex:1;padding:6px}#vsw [data-view=tile]{display:none}}
+.help{position:absolute;z-index:5;left:12px;right:12px;top:56px;max-width:620px;max-height:70vh;overflow:auto;background:var(--sf);border:1px solid var(--bd);border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,.25);padding:14px 16px;font-size:13px}
+.help h3{margin:0 0 8px;font-size:15px}.help h4{margin:14px 0 6px;font-size:13px;color:var(--tx2)}
+.help table{border-collapse:collapse;width:100%}.help td{padding:5px 6px;border-bottom:1px solid var(--bd);vertical-align:top}
+.help td:first-child{white-space:nowrap;width:1%}
+@media(max-width:700px){.help table,.help tbody,.help tr,.help td{display:block;width:auto!important}.help td{border:0;padding:2px 0}.help tr{border-bottom:1px solid var(--bd);padding:6px 0}}
+.ex{border:1px solid var(--bd);background:var(--bg);border-radius:6px;padding:2px 8px;font:12.5px monospace;color:var(--ac)}
+.vals{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
+code{background:var(--sf2);border-radius:4px;padding:0 4px;font-size:12px}
+.aio{margin:8px 10px 0;padding:10px 32px 10px 12px;background:var(--acb);border-radius:10px;font-size:13px;position:relative;line-height:1.5}
+.aio small{color:var(--tx2)}
+.aio .x{position:absolute;right:6px;top:6px;border:0;background:transparent;color:var(--tx2);font-size:14px}
+.err{color:#c0392b}
+.b.jev{background:#ece5ff;color:#5b3fc4;font-weight:600}
+.w.dark .b.jev{background:#2d2353;color:#c9b8ff}
+.quick{display:flex;flex-wrap:wrap;gap:6px;padding:4px 14px 6px}
+.quick .chip{font-size:12.5px}
+.first,.vers{margin-top:4px;font-size:12px;color:var(--tx3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.first a{color:var(--tx2)}
+.simb{border:0;background:transparent;color:var(--ac);font-size:12px;padding:0}
+.totop{position:absolute;right:16px;bottom:60px;z-index:4;border:1px solid var(--bd);background:var(--sf);border-radius:999px;padding:8px 12px;box-shadow:0 4px 12px rgba(0,0,0,.18);font-size:13px}
+.vsw{display:inline-flex;border:1px solid var(--bd);border-radius:999px;overflow:hidden;flex:none}
+.vsw button{border:0;background:var(--sf);padding:5px 10px;font-size:13px;color:var(--tx2)}
+.vsw button.on{background:var(--acb);color:var(--ac)}
+/* 한 줄 보기 */
+.list.compact .it{margin:0;border-radius:0;border-width:0 0 1px;padding:8px 12px;display:flex;align-items:center;gap:8px}
+.list.compact .it .top{flex:1;min-width:0;align-items:center}
+.list.compact .tt{-webkit-line-clamp:1;font-weight:500;font-size:13.5px}
+.list.compact .tags,.list.compact .pv,.list.compact .first,.list.compact .vers,.list.compact .sbtn,.list.compact .ser{display:none}
+.list.compact .mt{margin:0;flex:none;gap:8px}
+.list.compact .mt .au{display:none}
+.list.compact .cty{display:inline}
+.cty{display:none;flex:none;font-size:11.5px;color:var(--tx3)}
+/* 타일 보기 */
+.list.tile{display:grid;align-content:start;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:10px;padding:10px}
+.list.tile .it{margin:0;display:flex;flex-direction:column}
+.list.tile .pv{-webkit-line-clamp:3}
+.list.tile .more,.list.tile .quick,.list.tile .rh,.list.tile .empty,.list.tile .aio{grid-column:1/-1}
+/* 본문 영역: 모바일 = 세로, PC = 왼쪽 사이드바 */
+.mainw{flex:1;display:flex;flex-direction:column;min-height:0;position:relative}
+.side{background:var(--sf);border-bottom:1px solid var(--bd);padding:10px 12px 12px;max-height:48vh;overflow:auto}
+.pcbar{display:none}
+@media(min-width:1000px){
+  .pn{width:min(1320px,96vw);height:92vh}
+  .mainw{flex-direction:row}
+  .pn .side[hidden]{display:block!important}
+  .side{width:260px;flex:none;max-height:none;border-bottom:0;border-right:1px solid var(--bd);padding:12px 14px}
+  #filt{display:none}
+  .chips{gap:5px}
+  .side .chip{font-size:12.5px}
+  .bar .pcbar{display:inline-flex}
+}
 
 /* 글 페이지 시리즈 내비 */
 .nav{position:fixed;left:50%;transform:translateX(-50%);bottom:16px;z-index:2147483645;display:flex;align-items:center;gap:2px;background:var(--sf);border:1px solid var(--bd);border-radius:999px;padding:4px;box-shadow:0 4px 16px rgba(0,0,0,.2);font-size:13px;max-width:calc(100% - 130px)}
@@ -475,8 +839,11 @@ textarea{width:100%;height:200px;margin-top:8px;font:11px monospace;border:1px s
           <div class="qw"><span class="qi">🔍</span>
             <input class="q" id="q" placeholder="자료 검색 (예: 상태창 리스 -질문)" autocomplete="off" enterkeyhint="search">
             <button class="qc" id="qc" title="지우기" hidden>✕</button></div>
+          <div class="sm3" id="smode"><button data-smode="kw" title="입력하는 대로 바로 찾기">검색</button><button data-smode="sem" title="뜻이 비슷한 것까지 (Voyage 키)">의미</button><button data-smode="ai" title="문장으로 찾기 (Jev 키)">AI</button></div>
+          <button class="ib" id="helpBtn" title="검색 팁 (?)">ⓘ</button>
           <button class="ib" id="close" title="닫기 (Esc)">✕</button>
         </div>
+        <div class="help" id="help" hidden></div>
         <div class="bar">
           <button class="pill" id="filt">필터</button>
           <select class="pill" id="sort"></select>
@@ -486,18 +853,23 @@ textarea{width:100%;height:200px;margin-top:8px;font:11px monospace;border:1px s
           <button class="pill" id="bestOnly" title="추천 많은 글(개념글)만">🏅 개념글</button>
           <button class="pill" id="dlOnly" title="파일·다운로드 링크 있는 글만">📎 다운로드</button>
           <button class="pill" id="favOnly">★ 즐겨찾기</button>
-        </div>
-        <div class="fs" id="fsheet" hidden>
-          <div class="fg"><h4>종류</h4><div class="chips" id="ty"></div></div>
-          <div class="fg"><h4>플랫폼</h4><div class="chips" id="pl"></div></div>
-          <div class="fg"><h4>키워드 <span style="font-weight:400;color:var(--tx3)">· 누르면 검색어에 추가</span></h4><div class="chips" id="kw"></div></div>
-          <div class="fsf">
-            <label class="tg"><input type="checkbox" id="group"> 같은 자료의 버전·회차 글 묶어 보기</label>
-            <button class="lnk" id="freset">필터 초기화</button>
-          </div>
+          <span class="vsw" id="vsw"><button data-view="card" title="카드">☰</button><button data-view="compact" title="한 줄">≡</button><button data-view="tile" title="타일">▦</button></span>
         </div>
       </div>
-      <div class="bd" id="list"></div>
+      <div class="mainw" id="mainw">
+        <aside class="side" id="fsheet" hidden>
+          <div class="fg"><h4>종류</h4><div class="chips" id="ty"></div></div>
+          <div class="fg"><h4>플랫폼</h4><div class="chips" id="pl"></div></div>
+          <div class="fg"><h4>기능</h4><div class="chips" id="ft"></div></div>
+          <div class="fg"><h4>키워드 <span style="font-weight:400;color:var(--tx3)">· 누르면 검색어에 추가</span></h4><div class="chips" id="kw"></div></div>
+          <div class="fsf">
+            <label class="tg"><input type="checkbox" id="group"> 버전·회차 글 묶어 보기</label>
+            <button class="lnk" id="freset">필터 초기화</button>
+          </div>
+        </aside>
+        <div class="bd list" id="list"></div>
+        <button class="totop" id="totop" hidden>↑ 맨 위로</button>
+      </div>
       <div class="bd" id="settings" hidden>
         <div class="set">
           <h2 style="font-size:17px;margin:14px 0 0">⚙ 설정</h2>
@@ -516,6 +888,22 @@ textarea{width:100%;height:200px;margin-top:8px;font:11px monospace;border:1px s
             <div class="si col"><span>노란 테두리로 반짝일 말머리<small>아카 목록에서 이 말머리의 개념글이 반짝여요</small></span><input type="text" data-cfg="glowCats"></div>
             <div class="si"><span>반짝임 추가 기준 (추천 N 이상, 0=개념글만)</span><input type="number" data-cfg="glowRate"></div>
             <div class="si"><span>테마</span><button class="btn" id="theme"></button></div>
+          </div>
+          <h3>의미 검색 · AI 검색 <span style="font-weight:400;color:var(--tx3)">(선택 · 키 없어도 키워드 검색은 다 돼요)</span></h3>
+          <div class="sg">
+            <div class="si col"><span>Voyage API 키<small>의미 검색·비슷한 자료·재정렬용 (api.voyageai.com)</small></span><input type="password" data-key="v" autocomplete="off"></div>
+            <div class="si col"><span>Voyage 임베딩 모델</span><input type="text" data-ai="vmodel" list="vmodels"><datalist id="vmodels"><option value="voyage-4-large"><option value="voyage-4"><option value="voyage-4-lite"><option value="voyage-3.5"></datalist></div>
+            <div class="si"><span>Voyage 재정렬(rerank) 사용<small>의미 검색 상위 60개를 한 번 더 정렬</small></span><input type="checkbox" data-ai="rerank"></div>
+            <div class="si"><span>잡담 글까지 임베딩<small>끄면 자료 탭 글만 (비용 절약)</small></span><input type="checkbox" data-ai="embAll"></div>
+            <div class="si col"><span>임베딩 <small id="embState"></small></span>
+              <div class="sa" style="margin-top:8px"><button class="btn pri" id="embBuild">의미 검색 준비 (임베딩 만들기)</button><button class="btn" id="embClear">임베딩 지우기</button>
+              <button class="btn" id="embExport">임베딩 내보내기</button><button class="btn" id="embImportBtn">임베딩 가져오기</button></div>
+              <input type="file" id="embImport" accept=".json" hidden></div>
+            <div class="si"><span>Jev 제공처<small>문장 해석·후보 고르기</small></span><select data-ai="jprov" class="btn"><option value="openrouter">OpenRouter</option><option value="typesafe">TypeSafe 직접</option><option value="custom">직접 입력</option></select></div>
+            <div class="si col"><span>Jev API 키</span><input type="password" data-key="j" autocomplete="off"></div>
+            <div class="si col"><span>Jev 모델<small>비우면 기본값</small></span><input type="text" data-ai="jmodel" list="jmodels" placeholder="~typesafe/jev-latest"><datalist id="jmodels"><option value="~typesafe/jev-latest"><option value="typesafe/jev-1.13"><option value="jev-latest"><option value="jev-1.13.0"></datalist></div>
+            <div class="si col" id="jurlRow"><span>Jev 주소 (직접 입력일 때)</span><input type="text" data-ai="jurl" placeholder="https://.../v1/systemone"></div>
+            <div class="si"><span>이 브라우저에 키 저장<small>끄면 창을 닫을 때 잊어요. 키는 Voyage·Jev로만 전송돼요</small></span><input type="checkbox" data-ai="remember"></div>
           </div>
           <h3>데이터</h3>
           <div class="sa">
@@ -581,68 +969,130 @@ function paintStatus() {
   el.className = "st" + (statusErr ? " err" : "");
   el.textContent = statusMsg || (n ? `글 ${n.toLocaleString()}개 · 개념글 ${Object.values(posts).filter(isBest).length}개 · 본문 ${bodies.size}개 · ${meta.last ? ago(meta.last) + " 업데이트" : ""}` : "");
 }
-function chips(el, key, all, counts) {   // 결과가 있는 항목만 (선택된 건 항상)
-  el.innerHTML = all.filter(v => counts[v] || ui[key] === v).map(v =>
+function chips(el, key, all, counts) {   // 결과가 있는 항목만 (선택된 건 항상), 많은 순
+  el.innerHTML = all.filter(v => counts[v] || ui[key] === v).sort((a, b) => (counts[b] || 0) - (counts[a] || 0)).map(v =>
     `<button class="chip${ui[key] === v ? " on" : ""}" data-k="${key}" data-v="${esc(v)}">${esc(v)}<span class="n">${counts[v] || 0}</span></button>`).join("") || `<span style="font-size:12px;color:var(--tx3)">해당 없음</span>`;
 }
-const PERIOD_L = { all: "전체 기간", w: "최근 1주", m: "최근 1달", q: "최근 3달", y: "최근 1년" };
+const PERIOD_L = { all: "전체 기간", w: "최근 1주", m: "최근 1달", q: "최근 3달", h: "최근 6달", y: "최근 1년", v3: "플러그인 API v3 이후" };
+const QUICK = ["장기기억 플러그인", "상태창 모듈", "CSS 테마", "번역", "TTS", "삽화 이미지 생성", "NAI 그림체", "정규식", "로어북", "프리셋", "포켓리스", "캐시 비용 절약"];
+const isPC = () => matchMedia("(min-width:1000px)").matches;
+let aiHtml = "";
+function aiOut(h) { aiHtml = h || ""; const el = $("#aio"); if (el) { el.hidden = !aiHtml; el.querySelector("span").innerHTML = aiHtml; } }
+function card(g, ws, hot) {
+  const jp = S.jev && S.jev.q === ui.q.trim() && S.jev.map.get(g.sk) >= .005 ? `<span class="b jev" title="Jev가 이 자료를 고른 확률">Jev ${pct(S.jev.map.get(g.sk))}</span>` : "";
+  return `<div class="it">
+      <div class="top">
+        <a class="tt" href="${url(g.id)}" target="_blank" rel="noopener">${hl(g.t, ws)}</a>
+        <span class="cty">${esc(g.ty)}</span>
+        <button class="fav${favs.has(g.id) ? " on" : ""}" data-fav="${g.id}" title="즐겨찾기">${favs.has(g.id) ? "★" : "☆"}</button>
+      </div>
+      <div class="tags">${jp}${g.best ? `<span class="b best">🏅 개념글</span>` : ""}${g.gone ? `<span class="b gone">삭제됨</span>` : ""}${g.pl ? `<span class="b pl">${esc(g.pl)}</span>` : ""}<span class="b">${esc(g.ty)}</span>${g.dl.length ? `<span class="b dl" title="${esc(g.dl.join(", "))}">📎 ${esc(g.dl.join(" · "))}</span>` : ""}${g.f.slice(0, 4).map(f => `<span class="b f">#${esc(f)}</span>`).join("")}</div>
+      ${g.first ? `<div class="first">첫 글 <a href="${url(g.firstId)}" target="_blank" rel="noopener">${hl(g.first, ws)}</a></div>` : ""}
+      ${g.vers.length ? `<div class="vers" title="${esc(g.vers.join(" → "))}">버전 ${esc(g.vers.length > 6 ? g.vers.slice(0, 2).join(" → ") + " → … → " + g.vers.slice(-2).join(" → ") : g.vers.join(" → "))}</div>` : ""}
+      <div class="mt">
+        <span class="${hot === "r" ? "hot" : ""}">👍 ${g.r}</span>${g.v || g.cm ? `<span class="${hot === "cm" ? "hot" : ""}">💬 ${g.cm}</span><span class="${hot === "v" ? "hot" : ""}">👁 ${g.v.toLocaleString()}</span>` : ""}
+        ${g.a ? `<span class="au">${esc(g.a.split("#")[0])}</span>` : ""}<span>${ago(g.ts)}</span>
+        ${S.emb.has(g.sk) ? `<button class="simb" data-sim="${esc(g.sk)}" title="이 자료와 비슷한 자료 (키 필요 없음)">≈ 비슷한</button>` : ""}
+      </div>
+      ${g.body ? `<div class="pv">${snippet(g.body, ws)}</div>` : ""}
+      ${g.ps.length > 1 ? `<button class="sbtn" data-series="${esc(g.k)}">📚 <b>시리즈 ${g.ps.length}편</b>${g.ps.some(p => p.read) ? ` · ${g.ps.filter(p => p.read).length}편 읽음` : ""} <span style="float:right">${openSeries.has(g.k) ? "접기 ▴" : "펼치기 ▾"}</span></button>${openSeries.has(g.k) ? seriesList(g.ps, ws) : ""}` : ""}
+    </div>`;
+}
+let lastRs = [];
 function render() {
   if ($("#ov").hidden) return;
   W.classList.toggle("dark", ui.theme === "dark" || (ui.theme === "auto" && matchMedia("(prefers-color-scheme: dark)").matches));
-  const rs = results();
-  const cntOf = (k, list) => list.reduce((m, g) => (g[k] && (m[g[k]] = (m[g[k]] || 0) + 1), m), {});
-  // 종류·플랫폼 개수는 그 항목 필터를 뺀 결과 기준 (다른 항목으로 바꿔 볼 수 있게)
-  if (!$("#fsheet").hidden) {
+  const q = ui.q.trim(), rs = lastRs = results();
+  const cntOf = (k, list, multi) => list.reduce((m, g) => { for (const v of multi ? g[k] : [g[k]]) if (v) m[v] = (m[v] || 0) + 1; return m; }, {});
+  // 종류·플랫폼·기능 개수는 그 항목 필터를 뺀 결과 기준 (다른 항목으로 바로 바꿔 볼 수 있게)
+  if (!$("#fsheet").hidden || isPC()) {
     chips($("#ty"), "ty", [...TYPES.map(t => t[0]), "기타"], cntOf("ty", ui.ty ? results({ ty: "" }) : rs));
     chips($("#pl"), "pl", PLATS.map(p => p[0]), cntOf("pl", ui.pl ? results({ pl: "" }) : rs));
+    chips($("#ft"), "feat", FEATS.map(f => f[0]), cntOf("f", ui.feat ? results({ feat: "" }) : rs, true));
     const qw = ui.q.toLowerCase().split(/\s+/);
     $("#kw").innerHTML = KEYWORDS.map(k => `<button class="chip${qw.includes(k.toLowerCase()) ? " on" : ""}" data-kw="${esc(k)}">${esc(k)}</button>`).join("");
     $("#group").checked = ui.group;
   }
-  const nf = (ui.ty ? 1 : 0) + (ui.pl ? 1 : 0);
+  const nf = (ui.ty ? 1 : 0) + (ui.pl ? 1 : 0) + (ui.feat ? 1 : 0);
   $("#filt").innerHTML = `필터${nf ? `<span class="n">${nf}</span>` : ""} ${$("#fsheet").hidden ? "▾" : "▴"}`;
   $("#filt").classList.toggle("on", !!nf);
-  $("#sort").innerHTML = Object.entries(SORTS).map(([v, l]) => `<option value="${v}"${ui.sort === v ? " selected" : ""}>${l}</option>`).join("");
+  const effSort = ui.sort === "rel" && !relAvailable(q) ? "new" : ui.sort;
+  $("#sort").innerHTML = Object.entries(SORTS).map(([v, l]) => `<option value="${v}"${effSort === v ? " selected" : ""}${v === "rel" && !relAvailable(q) ? " disabled" : ""}>${l}</option>`).join("");
   $("#period").innerHTML = Object.entries(PERIOD_L).map(([v, l]) => `<option value="${v}"${ui.period === v ? " selected" : ""}>${l}</option>`).join("");
   $("#period").classList.toggle("on", ui.period !== "all");
   for (const k of ["favOnly", "bestOnly", "dlOnly", "resOnly"]) $("#" + k).classList.toggle("on", ui[k]);
+  root.querySelectorAll("#smode button").forEach(b => b.classList.toggle("on", b.dataset.smode === ui.smode));
+  root.querySelectorAll("#vsw button").forEach(b => b.classList.toggle("on", b.dataset.view === ui.view));
+  $("#q").placeholder = { kw: "자료 검색 (예: 상태창 리스 -질문)", sem: "뜻으로 찾기 (예: 대화를 오래 기억하게) · Enter", ai: "문장으로 찾기 (예: 리스용 장기기억 플러그인 추천) · Enter" }[ui.smode];
   $("#qc").hidden = !ui.q;
   paintStatus();
-  const ws = parseQ(ui.q.trim()).any;
+  const P = parseQuery(q), ws = S.override?.q === q ? S.override.toks : P.toks;
   const L = $("#list");
+  L.className = "bd list" + (ui.view === "tile" ? " tile" : ui.view === "compact" ? " compact" : "");
+  const aio = `<div class="aio" id="aio"${aiHtml ? "" : " hidden"}><span>${aiHtml}</span><button class="x" data-act="aiclose">✕</button></div>`;
   if (!Object.keys(posts).length) {
     L.innerHTML = `<div class="empty">아직 모은 글이 없어요.<br><br><button class="btn pri" data-act="sync">최근 글 가져오기</button> <button class="btn" data-act="full">전체 수집</button><br><small>전체 수집은 시간이 걸려요. 창을 닫아도 다음에 이어서 합니다.</small></div>`;
     return;
   }
   // 걸려 있는 조건 요약 (눌러서 해제)
   const act = [];
-  if (ui.ty) act.push(["ty", ui.ty]); if (ui.pl) act.push(["pl", ui.pl]);
-  const head = `<div class="rh"><span><b>${rs.length.toLocaleString()}</b>개</span>${act.map(([k, v]) => `<button class="ac" data-k="${k}" data-v="${esc(v)}">${esc(v)} <i>✕</i></button>`).join("")}</div>`;
+  if (ui.ty) act.push(["ty", ui.ty]); if (ui.pl) act.push(["pl", ui.pl]); if (ui.feat) act.push(["feat", "#" + ui.feat]);
+  if (S.simTo) act.push(["sim", "≈ " + ((groups().find(g => g.sk === S.simTo)?.t || "").slice(0, 22)) + "… 와 비슷한"]);
+  const mode = S.simTo ? "비슷한 자료" : !q ? "" : S.override?.q === q ? (S.jev?.q === q ? "AI 검색" : "AI(키 없음) 검색어") : (S.semFor === q && S.semScores ? (S.order?.q === q ? "의미+재정렬" : "의미 검색") : "키워드") + (P.ops ? " · 연산자" : "") + (P.bad.length ? ` · 날짜 형식 확인: ${P.bad.join(", ")}` : "");
+  const enterHint = q && ui.smode !== "kw" && !(S.semFor === q || S.override?.q === q) ? ` <span style="color:var(--ac)">· Enter로 ${ui.smode === "sem" ? "의미" : "AI"} 검색</span>` : "";
+  const head = `<div class="rh"><span><b>${rs.length.toLocaleString()}</b>개${mode ? ` · ${esc(mode)}` : ""}${enterHint}</span>${act.map(([k, v]) => `<button class="ac" data-unpill="${k}">${esc(v)} <i>✕</i></button>`).join("")}${act.length > 1 ? `<button class="lnk" data-unpill="all">모두 해제</button>` : ""}</div>`;
+  const quick = !q && !S.simTo ? `<div class="quick">${QUICK.map(x => `<button class="chip" data-quick="${esc(x)}">${esc(x)}</button>`).join("")}</div>` : "";
   if (!rs.length) {
-    const tips = [ui.resOnly && "📦 자료만", ui.bestOnly && "🏅 개념글", ui.dlOnly && "📎 다운로드", ui.favOnly && "★ 즐겨찾기", ui.period !== "all" && PERIOD_L[ui.period]].filter(Boolean);
-    L.innerHTML = head + `<div class="empty">결과가 없어요.${tips.length ? `<br><small>켜져 있는 조건: ${tips.join(", ")}</small>` : ""}<br><br><button class="btn" data-act="clear">조건 모두 풀기</button></div>`;
+    const tips = [ui.resOnly && "📦 자료만", ui.bestOnly && "🏅 개념글", ui.dlOnly && "📎 다운로드", ui.favOnly && "★ 즐겨찾기", ui.period !== "all" && PERIOD_L[ui.period], ...act.map(a => a[1])].filter(Boolean);
+    L.innerHTML = aio + head + `<div class="empty">결과가 없어요.${tips.length ? `<br><small>켜져 있는 조건: ${tips.map(esc).join(", ")}</small>` : ""}<br><br><button class="btn" data-act="clear">조건 모두 풀기</button></div>`;
     return;
   }
-  const hot = { rate: "r", cm: "cm", view: "v" }[ui.sort] || "";
-  L.innerHTML = head + rs.slice(0, shown).map(g => `
-    <div class="it">
-      <div class="top">
-        <a class="tt" href="${url(g.id)}" target="_blank" rel="noopener">${hl(g.t, ws)}</a>
-        <button class="fav${favs.has(g.id) ? " on" : ""}" data-fav="${g.id}" title="즐겨찾기">${favs.has(g.id) ? "★" : "☆"}</button>
-      </div>
-      <div class="tags">${g.best ? `<span class="b best">🏅 개념글</span>` : ""}${g.gone ? `<span class="b gone">삭제됨</span>` : ""}${g.pl ? `<span class="b pl">${esc(g.pl)}</span>` : ""}<span class="b">${esc(g.ty)}</span>${g.dl.length ? `<span class="b dl" title="${esc(g.dl.join(", "))}">📎 ${esc(g.dl.join(" · "))}</span>` : ""}${g.f.slice(0, 4).map(f => `<span class="b f">#${esc(f)}</span>`).join("")}</div>
-      <div class="mt">
-        <span class="${hot === "r" ? "hot" : ""}">👍 ${g.r}</span>${g.v || g.cm ? `<span class="${hot === "cm" ? "hot" : ""}">💬 ${g.cm}</span><span class="${hot === "v" ? "hot" : ""}">👁 ${g.v.toLocaleString()}</span>` : ""}
-        ${g.a ? `<span class="au">${esc(g.a.split("#")[0])}</span>` : ""}<span>${ago(g.ts)}</span>
-      </div>
-      ${g.body ? `<div class="pv">${snippet(g.body, ws)}</div>` : ""}
-      ${g.ps.length > 1 ? `<button class="sbtn" data-series="${esc(g.k)}">📚 <b>시리즈 ${g.ps.length}편</b>${g.ps.some(p => p.read) ? ` · ${g.ps.filter(p => p.read).length}편 읽음` : ""} <span style="float:right">${openSeries.has(g.k) ? "접기 ▴" : "펼치기 ▾"}</span></button>${openSeries.has(g.k) ? seriesList(g.ps, ws) : ""}` : ""}
-    </div>`).join("") + (rs.length > shown ? `<button class="more" data-act="more">더 보기 · ${(rs.length - shown).toLocaleString()}개 남음</button>` : "");
+  const hot = { rate: "r", cm: "cm", view: "v" }[effSort] || "";
+  L.innerHTML = aio + head + quick + rs.slice(0, shown).map(g => card(g, ws, hot)).join("") +
+    (rs.length > shown ? `<button class="more" data-act="more">더 보기 · ${(rs.length - shown).toLocaleString()}개 남음</button>` : "");
+}
+
+/* ---------- 도움말 ---------- */
+const exBtn = s => `<button class="ex" data-ex="${esc(s)}">${esc(s)}</button>`;
+const fieldVal = (k, v) => `${k}:${/\s/.test(v) ? `"${v}"` : v}`;
+function renderHelp() {
+  const vals = (k, arr) => `<div class="vals">${arr.filter(v => v !== "기타").map(v => exBtn(fieldVal(k, v))).join("")}</div>`;
+  $("#help").innerHTML = `<button class="ib" data-help-close style="float:right">✕</button><h3>검색 팁</h3>
+  <table>
+    <tr><td>${exBtn("장기기억 플러그인")}</td><td>띄어쓰기: 단어 중 <b>하나라도</b> 맞으면 나오고, 많이 맞을수록 위로</td></tr>
+    <tr><td>${exBtn('"상태창 모듈"')}</td><td><b>따옴표</b>: 그 글자가 붙어서 그대로 있어야 함</td></tr>
+    <tr><td>${exBtn("그림체 -남캐")}</td><td><b>-빼기</b>: 이 단어가 들어간 건 제외</td></tr>
+    <tr><td>${exBtn("+hypa 장기기억")}</td><td><b>+필수</b>: 이 단어는 무조건 있어야 함</td></tr>
+    <tr><td>${exBtn("TTS OR 음성")}</td><td><b>OR</b> (또는 <code>TTS|음성</code>): 둘 중 하나는 있어야 함</td></tr>
+    <tr><td>${exBtn("종류:플러그인 번역")}</td><td><b>종류: 플랫폼: 기능:</b> 분류로 거르기 (일부만 써도 됨: <code>종류:css</code>)</td></tr>
+    <tr><td>${exBtn("after:2026-01-06 플러그인")}</td><td><b>after: / before:</b> 최신 글 날짜로 거르기 (<code>2026</code>, <code>2026-01</code>도 됨)</td></tr>
+  </table>
+  <h4>섞어 쓰기</h4><div class="vals">${exBtn('"상태창" 종류:모듈 -얼헌')}${exBtn("삽화 OR 이미지 기능:장기기억")}${exBtn("테마 플랫폼:포크 after:2026")}</div>
+  <h4>검색 방식</h4>
+  <table>
+    <tr><td><b>검색</b></td><td>키워드 검색. 입력하는 대로 바로 바뀌어요. 키 필요 없음</td></tr>
+    <tr><td><b>의미</b></td><td>뜻이 비슷한 것까지 (예: "기억" → memory, hypa). <b>Voyage 키</b>와 임베딩 필요 · Enter</td></tr>
+    <tr><td><b>AI</b></td><td>문장으로 쓰면 Jev가 분류를 고르고 검색한 뒤 순서를 매겨요. <b>Jev 키</b> 필요 · Enter</td></tr>
+  </table>
+  <p style="color:var(--tx3);font-size:12px">연산자는 의미/AI 검색에서도 그대로 적용돼요 · 카드의 <b>≈ 비슷한</b>은 임베딩만 있으면 키 없이 돼요 · 단축키 <code>/</code> 검색창, <code>?</code> 이 도움말, <code>Alt+S</code> 열기/닫기</p>
+  <h4>분류 값 (눌러서 넣기)</h4>
+  <div><small>종류</small> ${vals("종류", TYPES.map(t => t[0]))}</div>
+  <div style="margin-top:6px"><small>플랫폼</small> ${vals("플랫폼", PLATS.map(p => p[0]))}</div>
+  <div style="margin-top:6px"><small>기능</small> ${vals("기능", FEATS.map(f => f[0]))}</div>`;
+}
+function toggleHelp(open) { const h = $("#help"), show = open ?? h.hidden; if (show && !h.innerHTML) renderHelp(); h.hidden = !show; }
+function embMsg(m, err) { const el = $("#embState"); if (el) { el.textContent = m; el.style.color = err ? "#c0392b" : ""; } if (err) logErr(m); }
+const embInfo = () => embMsg(S.emb.size ? `${S.emb.size.toLocaleString()}개 있음 (${S.embModel}) · ≈ 비슷한 자료는 키 없이 돼요` : "아직 없음 · Voyage 키를 넣고 아래 버튼을 누르세요");
+function setQuery(v, run) {
+  ui.q = v; $("#q").value = v; S.simTo = null; aiOut(""); shown = cfg.pageSize;
+  if (v && ui.sort === "new") ui.sort = "rel"; if (!v && ui.sort === "rel") ui.sort = "new";
+  saveUi(); render(); $("#list").scrollTop = 0;
+  if (run && v && ui.smode === "sem") runSearch("sem");
 }
 
 /* ---------- 이벤트 ---------- */
-const open = () => { $("#ov").hidden = false; shown = cfg.pageSize; render(); setTimeout(() => $("#q").focus(), 0); };
-const close = () => { $("#ov").hidden = true; };
+const open = () => { $("#ov").hidden = false; shown = cfg.pageSize; if (S.embModel !== ai.vmodel) embLoad().then(render); render(); if (isPC()) setTimeout(() => $("#q").focus(), 0); };
+const close = () => { $("#ov").hidden = true; toggleHelp(false); };
 $("#fab").onclick = open;
 $("#close").onclick = close;
 $("#ov").addEventListener("click", e => { if (e.target.id === "ov") close(); });
@@ -651,30 +1101,59 @@ $("#q").value = ui.q;
 $("#q").addEventListener("input", () => {
   $("#qc").hidden = !$("#q").value;
   clearTimeout(qT);
-  qT = setTimeout(() => { ui.q = $("#q").value; if (ui.q.trim() && ui.sort === "new") ui.sort = "rel"; if (!ui.q.trim() && ui.sort === "rel") ui.sort = "new"; shown = cfg.pageSize; saveUi(); render(); }, 150);
+  qT = setTimeout(() => {   // 입력할 땐 키워드만 바로 (의미/AI는 Enter·버튼으로만 → API 낭비 없음)
+    ui.q = $("#q").value; S.simTo = null;
+    if (ui.q.trim() && ui.sort === "new") ui.sort = "rel"; if (!ui.q.trim() && ui.sort === "rel") ui.sort = "new";
+    shown = cfg.pageSize; saveUi(); render();
+  }, 150);
+});
+$("#q").addEventListener("keydown", e => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); clearTimeout(qT); ui.q = $("#q").value; runSearch(ui.smode); if (!isPC()) $("#q").blur(); } });
+root.querySelectorAll("#smode button").forEach(b => b.onclick = () => { ui.q = $("#q").value; runSearch(b.dataset.smode); });
+root.querySelectorAll("#vsw button").forEach(b => b.onclick = () => { ui.view = b.dataset.view; saveUi(); render(); });
+$("#helpBtn").onclick = e => { e.stopPropagation(); toggleHelp(); };
+$("#help").addEventListener("click", e => {
+  if (e.target.closest("[data-help-close]")) return toggleHelp(false);
+  const b = e.target.closest("[data-ex]"); if (!b) return;
+  const ex = b.dataset.ex, cur = ui.q.trim();
+  toggleHelp(false);
+  setQuery(/^(종류|플랫폼|기능):/.test(ex) && b.closest(".vals") && cur ? cur + " " + ex : ex, true);
 });
 $("#sort").onchange = e => { ui.sort = e.target.value; saveUi(); render(); };
 $("#period").onchange = e => { ui.period = e.target.value; shown = cfg.pageSize; saveUi(); render(); };
 $("#filt").onclick = () => { $("#fsheet").hidden = !$("#fsheet").hidden; render(); };
-$("#qc").onclick = () => { $("#q").value = ""; ui.q = ""; if (ui.sort === "rel") ui.sort = "new"; saveUi(); render(); $("#q").focus(); };
-$("#freset").onclick = () => { ui.ty = ""; ui.pl = ""; ui.q = ""; $("#q").value = ""; if (ui.sort === "rel") ui.sort = "new"; saveUi(); render(); };
+$("#qc").onclick = () => { S.override = null; S.order = null; S.jev = null; setQuery(""); $("#q").focus(); };
+$("#freset").onclick = () => { ui.ty = ""; ui.pl = ""; ui.feat = ""; S.simTo = null; setQuery(""); };
 const themeLabel = () => { $("#theme").textContent = { auto: "시스템 따라감", dark: "다크", light: "라이트" }[ui.theme]; };
 $("#group").onclick = () => { ui.group = !ui.group; saveUi(); render(); };
-$("#favOnly").onclick = () => { ui.favOnly = !ui.favOnly; saveUi(); render(); };
-$("#bestOnly").onclick = () => { ui.bestOnly = !ui.bestOnly; saveUi(); render(); };
-$("#dlOnly").onclick = () => { ui.dlOnly = !ui.dlOnly; saveUi(); render(); };
-$("#resOnly").onclick = () => { ui.resOnly = !ui.resOnly; saveUi(); render(); };
+for (const k of ["favOnly", "bestOnly", "dlOnly", "resOnly"]) $("#" + k).onclick = () => { ui[k] = !ui[k]; shown = cfg.pageSize; saveUi(); render(); };
 $("#sync").onclick = () => sync("auto");
+function fillSettings() {
+  root.querySelectorAll("[data-cfg]").forEach(i => { i.value = cfg[i.dataset.cfg]; });
+  root.querySelectorAll("[data-ai]").forEach(i => { i.type === "checkbox" ? (i.checked = !!ai[i.dataset.ai]) : (i.value = ai[i.dataset.ai] || ""); });
+  root.querySelectorAll("[data-key]").forEach(i => { i.value = keys[i.dataset.key] || ""; });
+  $("#jurlRow").hidden = ai.jprov !== "custom";
+  themeLabel(); embInfo();
+}
 $("#menu").onclick = () => {
   const s = $("#settings"); s.hidden = !s.hidden;
-  $("#list").hidden = !s.hidden; $("#hd").hidden = !s.hidden;
+  $("#mainw").hidden = !s.hidden; $("#hd").hidden = !s.hidden;
   $("#menu").textContent = s.hidden ? "⚙ 설정" : "← 돌아가기";
-  themeLabel(); if (s.hidden) render();
-  root.querySelectorAll("[data-cfg]").forEach(i => { i.value = cfg[i.dataset.cfg]; });
+  if (!s.hidden) fillSettings(); else render();
 };
 root.querySelectorAll("[data-cfg]").forEach(i => i.addEventListener("change", () => {
-  cfg[i.dataset.cfg] = i.type === "text" ? i.value.trim() : Math.max(0, num(i.value)); _rs = null; save(K.cfg, cfg); schedule(); markPage(); render();
+  cfg[i.dataset.cfg] = i.type === "text" ? i.value.trim() : Math.max(0, num(i.value)); _rs = null; dataVer++; save(K.cfg, cfg); schedule(); markPage();
 }));
+root.querySelectorAll("[data-ai]").forEach(i => i.addEventListener("change", async () => {
+  const k = i.dataset.ai; ai[k] = i.type === "checkbox" ? i.checked : i.value.trim(); saveAi();
+  if (k === "vmodel") { await embLoad(); S.semScores = null; embInfo(); }
+  $("#jurlRow").hidden = ai.jprov !== "custom";
+}));
+root.querySelectorAll("[data-key]").forEach(i => i.addEventListener("change", () => { keys[i.dataset.key] = i.value.trim(); saveAi(); }));
+$("#embBuild").onclick = () => embBuild();
+$("#embClear").onclick = async () => { if (confirm("만들어 둔 임베딩을 모두 지울까요?")) { await embClear(); embInfo(); } };
+$("#embExport").onclick = () => S.emb.size ? embExport() : embMsg("내보낼 임베딩이 없어요", true);
+$("#embImportBtn").onclick = () => $("#embImport").click();
+$("#embImport").onchange = e => { const f = e.target.files[0]; if (f) embImport(f).then(embInfo); e.target.value = ""; };
 $("#full").onclick = () => sync("full");
 $("#stop").onclick = () => { stopReq = true; };
 $("#theme").onclick = () => { ui.theme = { auto: "dark", dark: "light", light: "auto" }[ui.theme]; saveUi(); themeLabel(); W.classList.toggle("dark", ui.theme === "dark" || (ui.theme === "auto" && matchMedia("(prefers-color-scheme: dark)").matches)); };
@@ -682,6 +1161,13 @@ $("#export").onclick = () => {
   const blob = new Blob([JSON.stringify({ built: new Date().toISOString(), posts: Object.values(posts) })], { type: "application/json" });
   const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `arca-${BOARD}-${new Date().toISOString().slice(0, 10)}.json`; a.click();
 };
+// 무한 스크롤 + 맨 위로
+$("#list").addEventListener("scroll", () => {
+  const L = $("#list");
+  $("#totop").hidden = L.scrollTop < 800;
+  if (L.scrollTop + L.clientHeight > L.scrollHeight - 600 && lastRs.length > shown) { shown += cfg.pageSize; render(); }
+}, { passive: true });
+$("#totop").onclick = () => $("#list").scrollTo({ top: 0, behavior: "smooth" });
 $("#diag").onclick = async () => {
   setStatus("진단 중… (요청 2번)");
   const P = Object.values(posts), cnt = f => P.reduce((m, p) => { const k = f(p) || "(없음)"; m[k] = (m[k] || 0) + 1; return m; }, {});
@@ -731,34 +1217,42 @@ article-head HTML: ${html(d.querySelector(".article-head, .article-wrapper"))}`;
   try { await navigator.clipboard.writeText(txt); setStatus("진단 정보를 복사했어요. 그대로 붙여 주세요"); } catch { setStatus("아래 칸을 길게 눌러 전체 복사해 주세요"); }
 };
 $("#reset").onclick = () => {
-  if (!confirm("모은 글 데이터를 전부 지울까요? (즐겨찾기는 유지)")) return;
-  posts = {}; meta = { last: 0, fullPage: 0, fullDone: false }; save(K.posts, posts); save(K.meta, meta); render();
+  if (!confirm("모은 글 데이터를 전부 지울까요? (즐겨찾기·임베딩은 유지)")) return;
+  posts = {}; meta = { last: 0, fullPage: 0, fullDone: false }; save(K.posts, posts); save(K.meta, meta); dataVer++;
 };
 root.addEventListener("click", e => {
   const kb = e.target.closest("[data-kw]");
   if (kb) {   // 키워드 칩: 검색어에 넣었다 뺐다
     const k = kb.dataset.kw, ws = ui.q.split(/\s+/).filter(Boolean), i = ws.findIndex(w => w.toLowerCase() === k.toLowerCase());
     i >= 0 ? ws.splice(i, 1) : ws.push(k);
-    ui.q = ws.join(" "); $("#q").value = ui.q;
-    ui.sort = ui.q ? (ui.sort === "new" ? "rel" : ui.sort) : (ui.sort === "rel" ? "new" : ui.sort);
-    shown = cfg.pageSize; saveUi(); render(); return;
+    return setQuery(ws.join(" "));
   }
+  const qb = e.target.closest("[data-quick]"); if (qb) return setQuery(ui.q.trim() === qb.dataset.quick ? "" : qb.dataset.quick, true);
   const sb = e.target.closest("[data-series]");
   if (sb) { const k = sb.dataset.series; openSeries.has(k) ? openSeries.delete(k) : openSeries.add(k); render(); return; }
-  const t = e.target.closest("[data-k],[data-period],[data-fav],[data-act]");
+  const sim = e.target.closest("[data-sim]");
+  if (sim) { S.simTo = sim.dataset.sim; S.override = null; S.order = null; ui.q = ""; $("#q").value = ""; aiOut(""); ui.ty = ui.pl = ui.feat = ""; shown = cfg.pageSize; render(); $("#list").scrollTop = 0; return; }
+  const up = e.target.closest("[data-unpill]");
+  if (up) { const k = up.dataset.unpill; if (k === "ty" || k === "all") ui.ty = ""; if (k === "pl" || k === "all") ui.pl = ""; if (k === "feat" || k === "all") ui.feat = ""; if (k === "sim" || k === "all") S.simTo = null; shown = cfg.pageSize; saveUi(); render(); return; }
+  if (!e.target.closest("#help,#helpBtn")) toggleHelp(false);
+  const t = e.target.closest("[data-k],[data-fav],[data-act]");
   if (!t) return;
   if (t.dataset.k) { ui[t.dataset.k] = ui[t.dataset.k] === t.dataset.v ? "" : t.dataset.v; }
-  else if (t.dataset.period) ui.period = t.dataset.period;
-  else if (t.dataset.fav) { const id = +t.dataset.fav; favs.has(id) ? favs.delete(id) : favs.add(id); save(K.fav, [...favs]); }
+  else if (t.dataset.fav) { const id = +t.dataset.fav; favs.has(id) ? favs.delete(id) : favs.add(id); save(K.fav, [...favs]); t.classList.toggle("on", favs.has(id)); t.textContent = favs.has(id) ? "★" : "☆"; return; }
   else if (t.dataset.act === "more") { shown += cfg.pageSize; render(); return; }
   else if (t.dataset.act === "full") return sync("full");
   else if (t.dataset.act === "sync") return sync("auto");
-  else if (t.dataset.act === "clear") { Object.assign(ui, { ty: "", pl: "", q: "", period: "all", favOnly: false, bestOnly: false, dlOnly: false, resOnly: false }); $("#q").value = ""; if (ui.sort === "rel") ui.sort = "new"; }
+  else if (t.dataset.act === "aiclose") return aiOut("");
+  else if (t.dataset.act === "clear") { Object.assign(ui, { ty: "", pl: "", feat: "", q: "", period: "all", favOnly: false, bestOnly: false, dlOnly: false, resOnly: false }); S.simTo = null; $("#q").value = ""; if (ui.sort === "rel") ui.sort = "new"; }
   shown = cfg.pageSize; saveUi(); render();
 });
 document.addEventListener("keydown", e => {
-  if (e.altKey && e.code === "KeyS") { e.preventDefault(); $("#ov").hidden ? open() : close(); }
-  else if (e.key === "Escape" && !$("#ov").hidden) close();
+  if (e.altKey && e.code === "KeyS") { e.preventDefault(); $("#ov").hidden ? open() : close(); return; }
+  if ($("#ov").hidden) return;
+  const typing = /INPUT|SELECT|TEXTAREA/.test((root.activeElement || document.activeElement)?.tagName || "");
+  if (e.key === "Escape") { if (!$("#help").hidden) toggleHelp(false); else close(); }
+  else if (e.key === "/" && !typing) { e.preventDefault(); $("#q").focus(); $("#q").select(); }
+  else if (e.key === "?" && !typing) { e.preventDefault(); toggleHelp(); }
 }, true);
 try { GM_registerMenuCommand("자료 검색 열기", open); GM_registerMenuCommand("지금 업데이트", () => sync("auto")); } catch {}
 
