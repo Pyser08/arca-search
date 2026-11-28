@@ -15,6 +15,8 @@ https://raw.githubusercontent.com/Pyser08/arca-search/main/arca-search.user.js
 - 본문 수집: 열어 본 글은 자동 저장, 자료성 탭·개념글은 백그라운드로 천천히 수집 → 본문 검색·미리보기·본문 기반 분류
 - 📎 다운로드 있음 필터 (파일·GitHub·드라이브 등 링크 감지), 삭제된 글 표시
 - 시리즈: 회차순 목록·읽음 표시, 글 페이지 하단 이전편/다음편 내비게이터
+- 기본 탑재 데이터(seed.js): 설치하자마자 기존 자료 검색 가능. `data/*.csv`를 넣고 `python3 -I tools/build-seed.py`로 재생성
+- 다운로드 감지: 리스릴름, GitHub, Proton Drive, 구글드라이브, MEGA, 첨부파일
 - 단축키 Alt+S
 
 수집 데이터는 내 브라우저(Tampermonkey 저장소)에만 저장됩니다.

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         아카 AI채팅 자료 검색기
 // @namespace    arca-search
-// @version      1.4.0
+// @version      1.5.0
 // @description  arca.live/b/characterai 글 목록을 직접 모아서 분류·검색·정렬(추천/댓글/조회/최신)하고, 들어올 때마다 새 글을 자동으로 반영합니다.
 // @match        https://arca.live/b/characterai*
 // @run-at       document-idle
@@ -9,6 +9,7 @@
 // @grant        GM_setValue
 // @grant        GM_deleteValue
 // @grant        GM_registerMenuCommand
+// @require      https://raw.githubusercontent.com/Pyser08/arca-search/main/seed.js?v=2026-11-18-4140
 // @noframes
 // @homepageURL  https://github.com/Pyser08/arca-search
 // @updateURL    https://raw.githubusercontent.com/Pyser08/arca-search/main/arca-search.user.js
@@ -46,41 +47,46 @@ const saveUi = () => save(K.ui, ui);
 
 /* ============================== 분류 규칙 ============================== */
 // 제목(+카테고리 말머리)만 보고 분류. 위에서부터 먼저 맞는 것.
+// 분류 이름은 기본 탑재 데이터(CSV)와 같은 체계
 const TYPES = [
-  ["플러그인", /플러그인|plugin|\.js\b/i],
-  ["모듈", /모듈|module/i],
-  ["프리셋", /프리셋|preset|프롬프트\s*세트|jb\b|탈옥/i],
-  ["테마·CSS", /테마|css|스킨|ui\s*꾸미|html/i],
+  ["Risu 포크(클라이언트)", /포크\s*(클라|버전|빌드)|fork.*(client|build)|lbi-?\d/i],
+  ["플러그인", /플러그인|plugin|\.js\b|애드온|addon/i],
+  ["모듈", /모듈|module|\.risum\b/i],
+  ["프리셋", /프리셋|preset|\.risup/i],
+  ["CSS/테마", /테마|css|스킨|ui\s*꾸미|html|스타일러/i],
   ["정규식", /정규식|regex|리젝스/i],
-  ["로어북", /로어북|lorebook|로어/i],
-  ["캐릭터", /캐릭터\s*카드|봇\s*카드|\bcharx?\b|캐릭터\s*공유|봇\s*공유|캐릭\b/i],
-  ["에셋·이미지", /에셋|asset|이미지\s*팩|일러스트|표정/i],
-  ["프로그램·툴", /프로그램|툴\b|tool|확장|extension|유저스크립트|스크립트|exe|앱\b/i],
-  ["가이드·팁", /가이드|팁\b|tip|강좌|공략|사용법|하는\s*법|정리|설명|질문|faq/i],
+  ["로어북", /로어북|lorebook/i],
+  ["그림체/이미지 프롬프트", /그림체|화풍|작가\s*태그|nai\s*태그|이미지\s*프롬/i],
+  ["봇/DLC", /캐릭터\s*카드|봇\s*카드|\bcharx?\b|봇\s*공유|캐릭\s*공유|\bdlc\b|확장팩|봇\b/i],
+  ["에셋/이미지", /에셋|asset|이미지\s*팩|일러스트|표정|스탠딩|배경\s*이미지/i],
+  ["프롬프트/지침", /프롬프트|프롬\b|지침|시스템\s*프롬|jb\b|탈옥/i],
+  ["툴/앱/사이트", /프로그램|툴\b|tool|확장\s*프로그램|extension|유저스크립트|스크립트|exe|앱\b|사이트|웹\s*페이지/i],
+  ["가이드/팁", /가이드|팁\b|tip|강좌|공략|사용법|하는\s*법|정리|설명|faq/i],
 ];
 const PLATS = [
-  ["리스", /리스|risu/i],
-  ["포크", /포크|fork|risu\s*fork/i],
+  ["Risu 포크", /포크|fork|lbi/i],
+  ["Risu", /리스|risu/i],
   ["실리", /실리|sillytavern|tavern|타번/i],
-  ["NAI", /\bnai\b|노벨ai|novelai/i],
+  ["NAI", /\bnai\b|노벨ai|novelai|v4\.?5|v5f?\b/i],
   ["SD", /\bsd\b|stable\s*diffusion|comfy|webui/i],
 ];
 const FEATS = [
   ["장기기억", /장기\s*기억|메모리|memory|요약/i], ["상태창", /상태창|스테이터스|status/i],
-  ["번역", /번역|translat/i], ["TTS", /tts|음성|보이스/i], ["삽화", /삽화|이미지\s*생성|그림\s*생성/i],
-  ["그림체", /그림체|화풍|태그/i], ["캐시절약", /캐시|비용|토큰\s*절약/i], ["로어북", /로어북/i],
-  ["정규식", /정규식|regex/i], ["Gemini", /gemini|제미니|제미나이/i], ["Claude", /claude|클로드|opus|sonnet/i],
-  ["GPT", /\bgpt|openai|챗지피티/i], ["DeepSeek", /deepseek|딥시크/i], ["한글화", /한글화|한국어/i],
+  ["번역", /번역|translat/i], ["TTS/음성", /tts|음성|보이스/i], ["이미지", /삽화|이미지\s*생성|그림\s*생성|이미지/i],
+  ["생성", /생성|제너레이터|generator/i], ["UI/편의", /\bui\b|편의|단축키|버튼|레이아웃/i], ["게임/시뮬", /게임|시뮬|미니게임|rpg|가챠/i],
+  ["탈옥/검열", /탈옥|검열|jailbreak|필터\s*우회/i], ["캐시/비용", /캐시|비용|토큰\s*절약/i],
+  ["Gemini", /gemini|제미니|제미나이/i], ["Claude", /claude|클로드|opus|sonnet/i],
+  ["GPT", /\bgpt|openai|챗지피티/i], ["DeepSeek", /deepseek|딥시크/i],
 ];
-const RULES_VER = 1;
-const seriesKey = p => `${p.a}|${stem(p.t) || p.id}`;   // TYPES/PLATS/FEATS 고치면 올리기
+const RULES_VER = 2;
+const seriesKey = p => p.sg ? `s${p.sg}` : `${p.a}|${stem(p.t) || p.id}`;   // TYPES/PLATS/FEATS 고치면 올리기
 function classify(p) {
   const s = `${p.c || ""} ${p.t}`;
   const body = (bodies.get(p.id) || "").slice(0, 1500);     // 제목 우선, 제목으로 안 되면 본문
   const pick = (L, d) => (L.find(([, r]) => r.test(s)) || (body && L.find(([, r]) => r.test(body))) || [d])[0];
-  p.ty = pick(TYPES, "기타");
-  p.pl = pick(PLATS, "");
-  p.f = FEATS.filter(([, r]) => r.test(s) || (body && r.test(body))).map(([n]) => n);
+  p.ty = p.sty && p.sty !== "기타" ? p.sty : pick(TYPES, "기타");     // sty/spl/sf = 기본 탑재 데이터의 분류
+  p.pl = p.spl || pick(PLATS, "");
+  p.f = [...new Set([...(p.sf || []), ...FEATS.filter(([, r]) => r.test(s) || (body && r.test(body))).map(([n]) => n)])];
   return p;
 }
 
@@ -111,8 +117,27 @@ async function bodyLoadAll() {
     });
   } catch {}
 }
-const DL_EXT = /\.(charx|risum|risup|risupreset|risurealm|json|js|css|zip|7z|rar|txt|lua)(\?|#|$)/i;
-const DL_HOST = /(github\.com|gist\.github|raw\.githubusercontent|drive\.google|docs\.google|mega\.nz|huggingface\.co|realm\.risuai|chub\.ai|dropbox\.com|pixeldrain|catbox\.moe|mediafire)/i;
+const DL_EXT = /\.(charx|risum|risup|risupreset|risurealm|json|js|css|zip|7z|rar|lua)(\?|#|$)/i;
+const DL_HOSTS = [   // [표시 이름, 주소 패턴]
+  ["리스릴름", /realm\.risuai\.net|risuai\.net\/realm|realm\.risu/i],
+  ["GitHub", /github\.com|githubusercontent\.com|github\.io|gist\.github/i],
+  ["Proton", /drive\.proton\.me|proton\.me\/(urls|drive)|pdrv\.ch/i],
+  ["구글드라이브", /drive\.google\.com|docs\.google\.com/i],
+  ["MEGA", /mega\.nz|mega\.io/i],
+  ["HF", /huggingface\.co/i],
+  ["기타 링크", /dropbox\.com|pixeldrain|catbox\.moe|mediafire|chub\.ai/i],
+];
+const URL_RE = /https?:\/\/[^\s"'<>)\]]+/gi;
+function dlFrom(urls, txt) {
+  const dl = new Set();
+  for (const u of urls) {
+    const h = realHref(u);
+    const m = DL_HOSTS.find(([, r]) => r.test(h)); if (m) dl.add(m[0]);
+    if (DL_EXT.test(h)) dl.add("파일");
+  }
+  if (/\.(charx|risum|risup|risupreset)\b/i.test(txt || "")) dl.add("파일");
+  return [...dl];
+}
 function realHref(h) {   // 아카 외부링크 경유 주소 풀기
   try { const u = new URL(h, location.origin); if (/unsafelink/.test(u.hostname)) return decodeURIComponent(u.pathname.slice(1) + u.search); return u.href; } catch { return h; }
 }
@@ -122,14 +147,11 @@ function parseArticle(doc) {
   const c = el.cloneNode(true);
   c.querySelectorAll("br,p,div,li,h1,h2,h3,h4,tr").forEach(n => n.append("\n"));
   const txt = c.textContent.replace(/[ \t\u00a0]+/g, " ").replace(/\n\s*\n+/g, "\n").trim().slice(0, BODY_MAX);
-  const dl = new Set();
-  el.querySelectorAll("a[href]").forEach(a => {
-    const h = realHref(a.getAttribute("href")), t = a.textContent || "";
-    if (DL_EXT.test(h) || DL_EXT.test(t)) dl.add("파일");
-    const m = h.match(DL_HOST); if (m) dl.add(m[1].replace(/\\/g, "").split(".")[0].replace("raw", "github").replace("docs", "drive"));
-  });
-  if (/\.(charx|risum|risup|risupreset)\b/i.test(txt)) dl.add("파일");
-  return { txt, dl: [...dl] };
+  // 링크(a href) + 본문에 그냥 적힌 주소 + 첨부파일 이름 모두 확인
+  const urls = [...el.querySelectorAll("a[href]")].flatMap(a => [a.getAttribute("href"), a.textContent || ""]);
+  urls.push(...(el.textContent.match(URL_RE) || []));
+  const files = [...el.querySelectorAll("a[href]")].map(a => a.textContent || "").join(" ");
+  return { txt, dl: dlFrom(urls, txt + " " + files) };
 }
 async function saveArticle(id, a) {
   if (!posts[id]) return;
@@ -196,8 +218,8 @@ async function fetchPage(p, best) {
 function upsert(list) {
   let added = 0;
   for (const p of list) {
-    if (!posts[p.id]) added++;
-    posts[p.id] = classify(Object.assign(posts[p.id] || {}, p));
+    if (!posts[p.id] || posts[p.id].tu) added++;
+    posts[p.id] = classify(Object.assign(posts[p.id] || {}, p, { tu: 0, sn: 0 }));
   }
   return added;
 }
@@ -253,7 +275,8 @@ const PERIODS = { all: 0, w: 7, m: 30, q: 90, y: 365 };
 const SORTS = { new: "최신순", rate: "추천순", cm: "댓글순", view: "조회순", rel: "관련도순" };
 const normCat = s => String(s || "").replace(/\s+/g, "").toLowerCase();
 const glowSet = () => new Set(String(cfg.glowCats).split(",").map(normCat).filter(Boolean));
-const isBest = p => !!p.best || (cfg.bestRate > 0 && p.r >= cfg.bestRate);
+// 기본 데이터 글은 추천이 시리즈 합계라 글 수(sn)로 나눠서 판단
+const isBest = p => !!p.best || (cfg.bestRate > 0 && p.r / (p.sn || 1) >= cfg.bestRate);
 const glows = (p, set = glowSet()) => set.has(normCat(p.c)) && (isBest(p) || (cfg.glowRate > 0 && p.r >= cfg.glowRate));
 function groups() {
   const map = new Map();
@@ -465,7 +488,7 @@ function seriesList(ps, ws = [], cur = 0) {   // 오래된 글 → 최신 글 �
   const asc = [...ps].sort((a, b) => a.id - b.id);
   return `<ol class="ser">${asc.map((p, i) => `<li class="${p.id === cur ? "cur" : ""}${p.read ? " rd" : ""}">
     <span class="no">${i + 1}</span>
-    <a href="${url(p.id)}"${cur ? "" : ` target="_blank" rel="noopener"`}>${hl(p.t, ws)}</a>
+    <a href="${url(p.id)}"${cur ? "" : ` target="_blank" rel="noopener"`}>${p.tu ? `<i>이전 글 #${p.id}</i>` : hl(p.t, ws)}</a>
     <span class="sm">${isBest(p) ? "🏅 " : ""}${p.read ? "✓ " : ""}추천 ${p.r} · 댓글 ${p.cm} · ${ago(Date.parse(p.d))}${p.dl?.length ? " · 📎" : ""}</span>
     ${bodies.get(p.id) ? `<span class="sp">${esc(bodies.get(p.id).slice(0, 90).replace(/\n+/g, " "))}</span>` : ""}
   </li>`).join("")}</ol>`;
@@ -521,7 +544,7 @@ function render() {
       <button class="fav${favs.has(g.id) ? " on" : ""}" data-fav="${g.id}">${favs.has(g.id) ? "★" : "☆"}</button>
       <a class="tt" href="${url(g.id)}" target="_blank" rel="noopener">${hl(g.t, ws)}</a>
       <div class="nums"><span class="${hot === "r" ? "hot" : ""}">추천 <b>${g.r}</b></span><span class="${hot === "cm" ? "hot" : ""}">댓글 <b>${g.cm}</b></span><span class="${hot === "v" ? "hot" : ""}">조회 <b>${g.v.toLocaleString()}</b></span></div>
-      <div class="mt">${g.gone ? `<span class="b gone">삭제됨</span>` : ""}${g.dl.length ? `<span class="b dl" title="${esc(g.dl.join(", "))}">📎 ${esc(g.dl.join("·"))}</span>` : ""}${g.best ? `<span class="b best">🏅 개념글</span>` : ""}${g.pl ? `<span class="b pl">${esc(g.pl)}</span>` : ""}<span class="b">${esc(g.ty)}</span>${g.f.map(f => `<span>#${esc(f)}</span>`).join("")}<span>· ${esc(g.a.split("#")[0])}</span><span>· ${ago(g.ts)}</span></div>
+      <div class="mt">${g.gone ? `<span class="b gone">삭제됨</span>` : ""}${g.dl.length ? `<span class="b dl" title="${esc(g.dl.join(", "))}">📎 ${esc(g.dl.join("·"))}</span>` : ""}${g.best ? `<span class="b best">🏅 개념글</span>` : ""}${g.pl ? `<span class="b pl">${esc(g.pl)}</span>` : ""}<span class="b">${esc(g.ty)}</span>${g.f.map(f => `<span>#${esc(f)}</span>`).join("")}${g.a ? `<span>· ${esc(g.a.split("#")[0])}</span>` : ""}<span>· ${ago(g.ts)}</span></div>
       ${g.body ? `<div class="pv">${snippet(g.body, ws)}</div>` : ""}
       ${g.ps.length > 1 ? `<button class="sbtn" data-series="${esc(g.k)}">📚 시리즈 ${g.ps.length}편${g.ps.some(p => p.read) ? ` · ${g.ps.filter(p => p.read).length}편 읽음` : ""} ${openSeries.has(g.k) ? "▲" : "▼"}</button>${openSeries.has(g.k) ? seriesList(g.ps, ws) : ""}` : ""}
     </div>`).join("") + (rs.length > shown ? `<button class="btn more" data-act="more">더 보기 (${(rs.length - shown).toLocaleString()}개 남음)</button>` : "");
@@ -656,12 +679,35 @@ bodyLoadAll().then(async () => {
     if (posts[artId]) { posts[artId].read = 1; save(K.posts, posts); }
     seriesNav();
   }
+  applySeed();
   if (meta.rulesVer !== RULES_VER) {          // 분류 규칙이 바뀐 버전에서만 한 번 전체 재분류
-    Object.values(posts).forEach(classify);
+    Object.values(posts).forEach(p => {
+      const b = bodies.get(p.id);
+      if (b) p.dl = [...new Set([...(p.dl || []), ...dlFrom(b.match(URL_RE) || [], b)])];   // 저장된 본문에서 링크 다시 찾기
+      classify(p);
+    });
     meta.rulesVer = RULES_VER; save(K.posts, posts); save(K.meta, meta);
   }
   markPage(); render();
 });
+
+/* ---------- 기본 탑재 데이터 (seed.js) ---------- */
+function applySeed() {
+  const S = typeof ARCA_SEED !== "undefined" ? ARCA_SEED : window.ARCA_SEED;
+  if (!S || meta.seedVer === S.ver) return;
+  let n = 0;
+  for (const [sg, t, ty, pl, f, d0, d1, r, ids] of S.g) {
+    const last = Math.max(...ids);
+    for (const id of ids) {
+      const seed = { sg, sty: ty, spl: pl, sf: f ? f.split(" ") : [] };
+      if (posts[id]) { Object.assign(posts[id], seed); classify(posts[id]); continue; }   // 이미 모은 글은 수치 유지, 분류·시리즈만
+      posts[id] = classify(Object.assign({ id, t, c: "", a: "", d: id === last ? d1 : d0, cm: 0, v: 0, r: id === last ? r : 0, sn: id === last ? ids.length : 0, seed: 1, tu: id === last ? 0 : 1 }, seed));
+      n++;
+    }
+  }
+  meta.seedVer = S.ver; save(K.posts, posts); save(K.meta, meta);
+  setStatus(`기본 데이터 ${n.toLocaleString()}개 글을 추가했어요 (${S.built} 기준)`);
+}
 
 /* ---------- 글 페이지 하단 시리즈 내비게이터 ---------- */
 function seriesNav() {
