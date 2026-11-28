@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         아카 AI채팅 자료 검색기
 // @namespace    arca-search
-// @version      1.2.1
+// @version      1.2.2
 // @description  arca.live/b/characterai 글 목록을 직접 모아서 분류·검색·정렬(추천/댓글/조회/최신)하고, 들어올 때마다 새 글을 자동으로 반영합니다.
 // @match        https://arca.live/b/characterai*
 // @run-at       document-idle
@@ -23,7 +23,7 @@ const BOARD = "characterai";
 const BOARD_PATH = `/b/${BOARD}`;
 const DEF = {
   autoMin: 30,        // 마지막 업데이트 후 이 시간(분)이 지나면 들어올 때 자동 업데이트
-  refreshDays: 7,     // 자동 업데이트 때 최근 N일 글은 추천·댓글 수를 다시 갱신
+  refreshDays: 1,     // 자동 업데이트 때 최근 N일 글만 추천·댓글 수를 다시 갱신 (0=새 글만)
   delayMs: 1500,      // 페이지 요청 간격 (너무 줄이면 아카에서 막힘)
   fullMaxPages: 300,  // 전체 수집 시 최대 페이지
   pageSize: 60,       // 한 번에 보여줄 결과 수
@@ -71,6 +71,7 @@ const FEATS = [
   ["정규식", /정규식|regex/i], ["Gemini", /gemini|제미니|제미나이/i], ["Claude", /claude|클로드|opus|sonnet/i],
   ["GPT", /\bgpt|openai|챗지피티/i], ["DeepSeek", /deepseek|딥시크/i], ["한글화", /한글화|한국어/i],
 ];
+const RULES_VER = 1;   // TYPES/PLATS/FEATS 고치면 올리기
 function classify(p) {
   const s = `${p.c || ""} ${p.t}`;
   const body = (bodies.get(p.id) || "").slice(0, 1500);     // 제목 우선, 제목으로 안 되면 본문
@@ -133,12 +134,14 @@ async function saveArticle(id, a) {
   classify(posts[id]);
 }
 async function fetchArticle(id) {
+  let p;
   const res = await fetch(`${BOARD_PATH}/${id}`, { credentials: "include" });
   if (res.status === 404 || res.status === 410) { posts[id].gone = 1; posts[id].hb = 1; return; }
   if (!res.ok) throw new Error(`본문 HTTP ${res.status}`);
   const html = await res.text();
   const a = parseArticle(new DOMParser().parseFromString(html, "text/html"));
-  if (!a) { if (/삭제된 게시물|존재하지 않는/.test(html)) { posts[id].gone = 1; posts[id].hb = 1; return; } throw new Error("본문을 못 읽었어요 (차단됐거나 페이지 구조가 바뀜)"); }
+  if (!a) { if (/삭제된 게시물|존재하지 않는/.test(html)) { posts[id].gone = 1; posts[id].hb = 1; return; } p = posts[id]; p.bf = (p.bf || 0) + 1; if (p.bf >= 2) p.hb = 1;   // 2번 실패한 글은 건너뜀
+    throw new Error("본문을 못 읽었어요 (차단됐거나 페이지 구조가 바뀜)"); }
   await saveArticle(id, a);
 }
 // 같은 자료의 버전 글 묶기용 키: 작성자 + 버전/괄호/특수문자 뺀 제목
@@ -205,14 +208,15 @@ async function sync(mode) {   // mode: "auto" | "full"
       const list = await fetchPage(page, best);
       if (!list.length) break;
       if (best) list.forEach(p => { p.best = true; });
-      added += upsert(list);
+      const fresh = upsert(list); added += fresh;
       if (mode === "full") { meta[pk] = page + 1; }
       save(K.posts, posts); save(K.meta, meta);
       setStatus(`${mode === "full" ? "전체 수집" : "업데이트"}${best ? " (개념글)" : ""} ${page}쪽 · 새 글 ${added}개`);
       if (mode === "auto") {
         // 최근 N일 범위를 다 훑었고, 이미 아는 글까지 내려왔으면 그만
+        // 이 쪽에 새 글이 하나도 없고, 갱신 기간(최근 N일)도 벗어났으면 그만 — 이미 본 글은 다시 안 훑음
         const oldest = Math.min(...list.map(p => Date.parse(p.d) || Date.now()));
-        if (oldest < cutoff) break;
+        if (!fresh && oldest < cutoff) break;
       }
       await sleep(cfg.delayMs + Math.random() * 500);
     }
@@ -220,9 +224,11 @@ async function sync(mode) {   // mode: "auto" | "full"
     // 자료성 탭 + 개념글 본문 (최신 글부터)
     const set = glowSet();
     const q = Object.values(posts).filter(p => !p.hb && (p.best || set.has(normCat(p.c)))).sort((a, b) => b.id - a.id);
+    let fails = 0;
     const lim = mode === "full" ? q.length : Math.min(q.length, cfg.bodyPerRun);
     for (let i = 0; i < lim && !stopReq; i++) {
-      await fetchArticle(q[i].id);
+      try { await fetchArticle(q[i].id); fails = 0; }
+      catch (e) { if (++fails >= 3) throw e; }              // 연속 3번 실패하면 차단으로 보고 멈춤
       if (i % 5 === 4 || i === lim - 1) save(K.posts, posts);
       setStatus(`본문 ${i + 1}/${lim}${q.length > lim ? ` (남은 ${q.length - lim}개는 다음에)` : ""}`);
       await sleep(cfg.delayMs + Math.random() * 500);
@@ -560,7 +566,10 @@ bodyLoadAll().then(async () => {
       save(K.posts, posts);
     }
   }
-  Object.values(posts).forEach(classify);   // 본문 반영해서 재분류
+  if (meta.rulesVer !== RULES_VER) {          // 분류 규칙이 바뀐 버전에서만 한 번 전체 재분류
+    Object.values(posts).forEach(classify);
+    meta.rulesVer = RULES_VER; save(K.posts, posts); save(K.meta, meta);
+  }
   markPage(); render();
 });
 
