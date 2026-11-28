@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         아카 AI채팅 자료 검색기
 // @namespace    arca-search
-// @version      2.2.0
+// @version      2.2.1
 // @description  arca.live/b/characterai 글 목록을 직접 모아서 분류·검색·정렬(추천/댓글/조회/최신)하고, 들어올 때마다 새 글을 자동으로 반영합니다.
 // @match        https://arca.live/b/characterai*
 // @run-at       document-idle
@@ -29,6 +29,7 @@ const BOARD = "characterai";
 const BOARD_PATH = `/b/${BOARD}`;
 const DEF = {
   autoStart: 1,       // 사이트 들어오면 바로 분석 (마크까지만)
+  autoGap: 3,         // 마지막 분석 후 이 시간(분) 안에 페이지를 옮기면 다시 분석하지 않음 (차단 방지)
   autoMin: 30,        // 마지막 업데이트 후 이 시간(분)이 지나면 들어올 때 자동 업데이트
   refreshDays: 0,     // 0 = 마크(지난번 최신 글)까지만. N이면 최근 N일 글의 추천·댓글 수도 다시 갱신
   delayMs: 1500,      // 페이지 요청 간격 (너무 줄이면 아카에서 막힘)
@@ -391,7 +392,6 @@ function parseQuery(q) {
   pcache.set(q, P);
   return P;
 }
-const parseQ = parseQuery;
 const hasTerm = (g, x) => {
   if (x.exact) return g.hay.includes(x.t);
   if (g.hay.includes(x.t)) return true;
@@ -902,6 +902,7 @@ code{background:var(--sf2);border-radius:4px;padding:0 4px;font-size:12px}
           <h3>업데이트</h3>
           <div class="sg">
             <div class="si"><span>들어오면 바로 분석<small>1=켬, 0=끔 · 지난번 마크한 글까지만 읽어요</small></span><input type="number" data-cfg="autoStart"></div>
+            <div class="si"><span>다시 분석까지 최소 간격 (분)<small>글을 연달아 열 때 매번 분석하지 않게 (차단 방지)</small></span><input type="number" data-cfg="autoGap"></div>
             <div class="si"><span>머무는 동안 자동 업데이트 간격 (분)<small>0이면 끔</small></span><input type="number" data-cfg="autoMin"></div>
             <div class="si"><span>추천·댓글 수 다시 읽을 기간 (일)<small>0이면 마크까지만 (가장 빠름)</small></span><input type="number" data-cfg="refreshDays"></div>
             <div class="si"><span>요청 간격 (ms)<small>1000 이상 권장 · 너무 짧으면 차단</small></span><input type="number" data-cfg="delayMs"></div>
@@ -1441,7 +1442,7 @@ function schedule(first) {
   clearTimeout(timer);
   if (!cfg.autoMin && !first) return;
   if (first && cfg.autoStart !== 0) {   // 사이트에 들어오면 바로 분석 시작
-    timer = setTimeout(async () => { if (!busy && !lockedByOther()) await sync("auto"); schedule(); }, 2500);
+    timer = setTimeout(async () => { meta = load(K.meta, meta); if (!busy && !lockedByOther() && Date.now() - (meta.last || 0) >= cfg.autoGap * 6e4) await sync("auto"); schedule(); }, 2500);
     return;
   }
   if (!cfg.autoMin) return;
