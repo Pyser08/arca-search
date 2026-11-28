@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         아카 AI채팅 자료 검색기
 // @namespace    arca-search
-// @version      2.0.0
+// @version      2.1.0
 // @description  arca.live/b/characterai 글 목록을 직접 모아서 분류·검색·정렬(추천/댓글/조회/최신)하고, 들어올 때마다 새 글을 자동으로 반영합니다.
 // @match        https://arca.live/b/characterai*
 // @run-at       document-idle
@@ -798,9 +798,11 @@ code{background:var(--sf2);border-radius:4px;padding:0 4px;font-size:12px}
 .list.compact .tt{-webkit-line-clamp:1;font-weight:500;font-size:13.5px}
 .list.compact .tags,.list.compact .pv,.list.compact .first,.list.compact .vers,.list.compact .sbtn,.list.compact .ser{display:none}
 .list.compact .mt{margin:0;flex:none;gap:8px}
-.list.compact .mt .au{display:none}
+.list.compact .mt .au,.list.compact .mt .x2,.list.compact .simb{display:none}
 .list.compact .cty{display:inline}
 .cty{display:none;flex:none;font-size:11.5px;color:var(--tx3)}
+.list.compact .top{display:contents}.list.compact .tt{flex:1;min-width:0}.list.compact .mt{order:3}.list.compact .fav{order:9}
+@media(max-width:700px){.list.compact .cty{display:none}.list.compact .it{gap:6px;padding:9px 10px}}
 /* 타일 보기 */
 .list.tile{display:grid;align-content:start;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:10px;padding:10px}
 .list.tile .it{margin:0;display:flex;flex-direction:column}
@@ -821,6 +823,18 @@ code{background:var(--sf2);border-radius:4px;padding:0 4px;font-size:12px}
   .bar .pcbar{display:inline-flex}
 }
 
+/* 튜토리얼 */
+.tut{position:fixed;inset:0;z-index:2147483647}
+.tut .hole{position:fixed;border-radius:12px;box-shadow:0 0 0 9999px rgba(0,0,0,.6);transition:all .25s ease;pointer-events:none;outline:2px solid #fff}
+.tut .bub{position:fixed;width:min(340px,calc(100vw - 24px));background:var(--sf);color:var(--tx);border-radius:14px;padding:16px 16px 12px;box-shadow:0 12px 40px rgba(0,0,0,.35);transition:top .25s ease,left .25s ease}
+.tut .bub h4{margin:0 0 6px;font-size:15px}
+.tut .bub p{margin:0;font-size:13.5px;line-height:1.6;color:var(--tx2)}
+.tut .bub p b{color:var(--tx)}
+.tut .nav2{display:flex;align-items:center;gap:8px;margin-top:14px}
+.tut .dots{flex:1;display:flex;gap:4px}
+.tut .dots i{width:6px;height:6px;border-radius:50%;background:var(--bd)}
+.tut .dots i.on{background:var(--ac);width:16px;border-radius:3px}
+.tut .skip{border:0;background:transparent;color:var(--tx3);font-size:13px;padding:6px}
 /* 글 페이지 시리즈 내비 */
 .nav{position:fixed;left:50%;transform:translateX(-50%);bottom:16px;z-index:2147483645;display:flex;align-items:center;gap:2px;background:var(--sf);border:1px solid var(--bd);border-radius:999px;padding:4px;box-shadow:0 4px 16px rgba(0,0,0,.2);font-size:13px;max-width:calc(100% - 130px)}
 .nav a,.nav button{border:0;background:transparent;color:var(--tx);padding:7px 12px;border-radius:999px;text-decoration:none;white-space:nowrap}
@@ -911,6 +925,7 @@ code{background:var(--sf2);border-radius:4px;padding:0 4px;font-size:12px}
             <button class="btn" id="stop">수집 멈추기</button>
             <button class="btn" id="export">JSON 내보내기</button>
             <button class="btn" id="diag">🩺 진단 정보 복사</button>
+            <button class="btn" id="tutAgain">📖 튜토리얼 다시 보기</button>
             <button class="btn dng" id="reset">데이터 초기화</button>
           </div>
           <textarea id="diagOut" hidden readonly></textarea>
@@ -923,6 +938,7 @@ code{background:var(--sf2);border-radius:4px;padding:0 4px;font-size:12px}
       </div>
     </div>
   </div>
+  <div class="tut" id="tut" hidden><div class="hole" id="thole"></div><div class="bub" id="tbub"></div></div>
 </div>`;
 const $ = s => root.querySelector(s);
 const W = $(".w");
@@ -990,7 +1006,7 @@ function card(g, ws, hot) {
       ${g.first ? `<div class="first">첫 글 <a href="${url(g.firstId)}" target="_blank" rel="noopener">${hl(g.first, ws)}</a></div>` : ""}
       ${g.vers.length ? `<div class="vers" title="${esc(g.vers.join(" → "))}">버전 ${esc(g.vers.length > 6 ? g.vers.slice(0, 2).join(" → ") + " → … → " + g.vers.slice(-2).join(" → ") : g.vers.join(" → "))}</div>` : ""}
       <div class="mt">
-        <span class="${hot === "r" ? "hot" : ""}">👍 ${g.r}</span>${g.v || g.cm ? `<span class="${hot === "cm" ? "hot" : ""}">💬 ${g.cm}</span><span class="${hot === "v" ? "hot" : ""}">👁 ${g.v.toLocaleString()}</span>` : ""}
+        <span class="${hot === "r" ? "hot" : ""}">👍 ${g.r}</span>${g.v || g.cm ? `<span class="x2 ${hot === "cm" ? "hot" : ""}">💬 ${g.cm}</span><span class="x2 ${hot === "v" ? "hot" : ""}">👁 ${g.v.toLocaleString()}</span>` : ""}
         ${g.a ? `<span class="au">${esc(g.a.split("#")[0])}</span>` : ""}<span>${ago(g.ts)}</span>
         ${S.emb.has(g.sk) ? `<button class="simb" data-sim="${esc(g.sk)}" title="이 자료와 비슷한 자료 (키 필요 없음)">≈ 비슷한</button>` : ""}
       </div>
@@ -1074,7 +1090,7 @@ function renderHelp() {
     <tr><td><b>의미</b></td><td>뜻이 비슷한 것까지 (예: "기억" → memory, hypa). <b>Voyage 키</b>와 임베딩 필요 · Enter</td></tr>
     <tr><td><b>AI</b></td><td>문장으로 쓰면 Jev가 분류를 고르고 검색한 뒤 순서를 매겨요. <b>Jev 키</b> 필요 · Enter</td></tr>
   </table>
-  <p style="color:var(--tx3);font-size:12px">연산자는 의미/AI 검색에서도 그대로 적용돼요 · 카드의 <b>≈ 비슷한</b>은 임베딩만 있으면 키 없이 돼요 · 단축키 <code>/</code> 검색창, <code>?</code> 이 도움말, <code>Alt+S</code> 열기/닫기</p>
+  <p style="color:var(--tx3);font-size:12px">연산자는 의미/AI 검색에서도 그대로 적용돼요 · 카드의 <b>≈ 비슷한</b>은 임베딩만 있으면 키 없이 돼요 · 단축키 <code>/</code> 검색창, <code>?</code> 이 도움말, <code>Alt+S</code> 열기/닫기 · <button class="lnk" data-act="tut">📖 튜토리얼 다시 보기</button></p>
   <h4>분류 값 (눌러서 넣기)</h4>
   <div><small>종류</small> ${vals("종류", TYPES.map(t => t[0]))}</div>
   <div style="margin-top:6px"><small>플랫폼</small> ${vals("플랫폼", PLATS.map(p => p[0]))}</div>
@@ -1090,8 +1106,58 @@ function setQuery(v, run) {
   if (run && v && ui.smode === "sem") runSearch("sem");
 }
 
+/* ---------- 튜토리얼 (처음 열 때 한 번) ---------- */
+const TUT = [
+  { t: "👋 아카 자료 검색기", d: "AI채팅 채널의 <b>자료 글 1만여 개</b>를 바로 검색할 수 있어요. 핵심만 30초 안에 알려 드릴게요." },
+  { el: "#q", t: "🔍 검색", d: "치는 대로 바로 찾아요. <b>-빼기</b>, <b>\"붙은 말\"</b>, <b>종류:모듈</b> 같은 문법도 돼요. 자세한 건 오른쪽 <b>ⓘ</b>." },
+  { el: "#smode", t: "🧠 검색 방식", d: "<b>검색</b>은 키워드, <b>의미</b>는 뜻이 비슷한 것까지, <b>AI</b>는 문장으로 물어보기. 의미·AI는 ⚙ 설정에 키를 넣으면 쓸 수 있어요 (없어도 검색은 다 돼요)." },
+  { el: "#resOnly", grow: "#favOnly", t: "📦 빠른 거르기", d: "<b>자료만</b>(기본 켜짐)은 잡담을 숨겨요. <b>🏅 개념글</b>, <b>📎 다운로드</b> 링크 있는 글, <b>★ 즐겨찾기</b>도 한 번에." },
+  { el: () => isPC() ? "#fsheet" : "#filt", t: "🗂 필터", d: () => isPC() ? "왼쪽에서 <b>종류·플랫폼·기능</b>으로 좁혀요. 숫자는 지금 조건에서 나오는 개수예요." : "<b>필터</b>를 누르면 <b>종류·플랫폼·기능</b>으로 좁힐 수 있어요." },
+  { el: "#list .it", t: "📄 결과 카드", d: "제목을 누르면 글이 새 탭에 열려요. <b>☆</b> 즐겨찾기, <b>📚 시리즈</b>는 회차별 글 목록, <b>≈ 비슷한</b>은 비슷한 자료 찾기." },
+  { el: "#sync", grow: "#menu", t: "↻ 자동 업데이트 · ⚙ 설정", d: "들어올 때마다 새 글을 알아서 가져와요. 설정에서 업데이트 간격, 개념글 기준, AI 키를 바꿀 수 있어요." },
+  { t: "✨ 아카에서도", d: "게시판 목록에선 <b>자료 탭 개념글이 노란 테두리로 반짝</b>이고, 시리즈 글을 열면 아래에 <b>◀ 이전편 · 다음편 ▶</b>이 떠요. <b>Alt+S</b>나 🔎 버튼으로 언제든 열 수 있어요." },
+];
+let tutI = -1;
+function tutShow(i) {
+  tutI = i; const st = TUT[i], tut = $("#tut"), hole = $("#thole"), bub = $("#tbub");
+  if (!st) return tutEnd();
+  tut.hidden = false;
+  const sel = typeof st.el === "function" ? st.el() : st.el;
+  const el = sel && root.querySelector(sel);
+  bub.innerHTML = `<h4>${st.t}</h4><p>${typeof st.d === "function" ? st.d() : st.d}</p>
+    <div class="nav2"><div class="dots">${TUT.map((_, k) => `<i class="${k === i ? "on" : ""}"></i>`).join("")}</div>
+    ${i < TUT.length - 1 ? `<button class="skip" data-tut="end">건너뛰기</button>` : ""}
+    ${i ? `<button class="btn" data-tut="prev">이전</button>` : ""}<button class="btn pri" data-tut="next">${i < TUT.length - 1 ? "다음" : "시작하기"}</button></div>`;
+  const W0 = innerWidth, H0 = innerHeight, bw = Math.min(340, W0 - 24);
+  if (el) {
+    el.scrollIntoView({ block: "nearest" });
+    let r = el.getBoundingClientRect();
+    if (st.grow) { const r2 = root.querySelector(st.grow)?.getBoundingClientRect(); if (r2) r = { left: Math.min(r.left, r2.left), top: Math.min(r.top, r2.top), right: Math.max(r.right, r2.right), bottom: Math.max(r.bottom, r2.bottom) }; }
+    const pad = 6, top = Math.max(4, r.top - pad), bottom = Math.min(H0 - 4, r.bottom + pad);
+    Object.assign(hole.style, { left: Math.max(4, r.left - pad) + "px", top: top + "px", width: (Math.min(W0 - 4, r.right + pad) - Math.max(4, r.left - pad)) + "px", height: (bottom - top) + "px", display: "" });
+    const bh = bub.offsetHeight || 180, below = bottom + 12 + bh < H0, above = top - 12 - bh > 0;
+    if (!below && !above && r.right + 16 + bw < W0) {   // 키 큰 요소(PC 사이드바 등)는 오른쪽에
+      bub.style.left = (r.right + 16) + "px"; bub.style.top = Math.max(12, Math.min(top, H0 - bh - 12)) + "px";
+    } else {
+      bub.style.top = (below ? bottom + 12 : Math.max(12, top - 12 - bh)) + "px";
+      bub.style.left = Math.min(Math.max(12, (r.left + r.right) / 2 - bw / 2), W0 - bw - 12) + "px";
+    }
+  } else {
+    Object.assign(hole.style, { left: W0 / 2 + "px", top: H0 / 2 + "px", width: "0px", height: "0px" });
+    bub.style.left = (W0 - bw) / 2 + "px";
+    bub.style.top = Math.max(12, (H0 - (bub.offsetHeight || 200)) / 2) + "px";
+  }
+}
+function tutEnd() { $("#tut").hidden = true; tutI = -1; ui.tut = 1; saveUi(); }
+function tutStart() { if (!$("#settings").hidden) $("#menu").click(); $("#fsheet").hidden = true; toggleHelp(false); render(); setTimeout(() => tutShow(0), 50); }
+$("#tut").addEventListener("click", e => {
+  const b = e.target.closest("[data-tut]"); if (!b) return;
+  const a = b.dataset.tut; a === "end" ? tutEnd() : tutShow(tutI + (a === "next" ? 1 : -1));
+});
+addEventListener("resize", () => { if (tutI >= 0) tutShow(tutI); });
+
 /* ---------- 이벤트 ---------- */
-const open = () => { $("#ov").hidden = false; shown = cfg.pageSize; if (S.embModel !== ai.vmodel) embLoad().then(render); render(); if (isPC()) setTimeout(() => $("#q").focus(), 0); };
+const open = () => { $("#ov").hidden = false; shown = cfg.pageSize; if (!ui.tut) setTimeout(tutStart, 300); if (S.embModel !== ai.vmodel) embLoad().then(render); render(); if (isPC()) setTimeout(() => $("#q").focus(), 0); };
 const close = () => { $("#ov").hidden = true; toggleHelp(false); };
 $("#fab").onclick = open;
 $("#close").onclick = close;
@@ -1150,6 +1216,7 @@ root.querySelectorAll("[data-ai]").forEach(i => i.addEventListener("change", asy
 }));
 root.querySelectorAll("[data-key]").forEach(i => i.addEventListener("change", () => { keys[i.dataset.key] = i.value.trim(); saveAi(); }));
 $("#embBuild").onclick = () => embBuild();
+$("#tutAgain").onclick = () => tutStart();
 $("#embClear").onclick = async () => { if (confirm("만들어 둔 임베딩을 모두 지울까요?")) { await embClear(); embInfo(); } };
 $("#embExport").onclick = () => S.emb.size ? embExport() : embMsg("내보낼 임베딩이 없어요", true);
 $("#embImportBtn").onclick = () => $("#embImport").click();
@@ -1243,6 +1310,7 @@ root.addEventListener("click", e => {
   else if (t.dataset.act === "full") return sync("full");
   else if (t.dataset.act === "sync") return sync("auto");
   else if (t.dataset.act === "aiclose") return aiOut("");
+  else if (t.dataset.act === "tut") return tutStart();
   else if (t.dataset.act === "clear") { Object.assign(ui, { ty: "", pl: "", feat: "", q: "", period: "all", favOnly: false, bestOnly: false, dlOnly: false, resOnly: false }); S.simTo = null; $("#q").value = ""; if (ui.sort === "rel") ui.sort = "new"; }
   shown = cfg.pageSize; saveUi(); render();
 });
@@ -1250,7 +1318,7 @@ document.addEventListener("keydown", e => {
   if (e.altKey && e.code === "KeyS") { e.preventDefault(); $("#ov").hidden ? open() : close(); return; }
   if ($("#ov").hidden) return;
   const typing = /INPUT|SELECT|TEXTAREA/.test((root.activeElement || document.activeElement)?.tagName || "");
-  if (e.key === "Escape") { if (!$("#help").hidden) toggleHelp(false); else close(); }
+  if (e.key === "Escape") { if (tutI >= 0) tutEnd(); else if (!$("#help").hidden) toggleHelp(false); else close(); }
   else if (e.key === "/" && !typing) { e.preventDefault(); $("#q").focus(); $("#q").select(); }
   else if (e.key === "?" && !typing) { e.preventDefault(); toggleHelp(); }
 }, true);
