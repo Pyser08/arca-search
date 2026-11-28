@@ -2,7 +2,7 @@
 
 arca.live/b/characterai 글 목록을 브라우저에서 직접 모아 분류·검색·정렬합니다.
 
-## 설치
+## 설치 (허락받은 사용자만)
 Tampermonkey 설치 후 아래 링크를 열면 설치 창이 뜹니다. 이후 새 버전은 자동으로 업데이트돼요.
 
 https://raw.githubusercontent.com/Pyser08/arca-search/main/arca-search.user.js
@@ -23,3 +23,6 @@ https://raw.githubusercontent.com/Pyser08/arca-search/main/arca-search.user.js
 - 단축키 Alt+S
 
 수집 데이터는 내 브라우저(Tampermonkey 저장소)에만 저장됩니다.
+
+## 라이선스
+**All Rights Reserved.** 저작권자(Pyser08)의 사전 허락 없이는 사용·설치·복제·수정·배포할 수 없습니다. 자세한 내용은 [LICENSE](LICENSE)를 보세요.
