@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         아카 AI채팅 자료 검색기
 // @namespace    arca-search
-// @version      1.3.1
+// @version      1.4.0
 // @description  arca.live/b/characterai 글 목록을 직접 모아서 분류·검색·정렬(추천/댓글/조회/최신)하고, 들어올 때마다 새 글을 자동으로 반영합니다.
 // @match        https://arca.live/b/characterai*
 // @run-at       document-idle
@@ -72,7 +72,8 @@ const FEATS = [
   ["정규식", /정규식|regex/i], ["Gemini", /gemini|제미니|제미나이/i], ["Claude", /claude|클로드|opus|sonnet/i],
   ["GPT", /\bgpt|openai|챗지피티/i], ["DeepSeek", /deepseek|딥시크/i], ["한글화", /한글화|한국어/i],
 ];
-const RULES_VER = 1;   // TYPES/PLATS/FEATS 고치면 올리기
+const RULES_VER = 1;
+const seriesKey = p => `${p.a}|${stem(p.t) || p.id}`;   // TYPES/PLATS/FEATS 고치면 올리기
 function classify(p) {
   const s = `${p.c || ""} ${p.t}`;
   const body = (bodies.get(p.id) || "").slice(0, 1500);     // 제목 우선, 제목으로 안 되면 본문
@@ -95,8 +96,10 @@ function idb() {
 }
 async function bodyPut(id, txt) {
   bodies.set(id, txt);
-  const d = await idb();
-  await new Promise(r => { const t = d.transaction("b", "readwrite"); t.objectStore("b").put(txt, id); t.oncomplete = t.onerror = r; });
+  try {   // IndexedDB가 막힌 환경(사생활 보호 모드 등)에서도 나머지는 동작하게
+    const d = await idb();
+    await new Promise(r => { const t = d.transaction("b", "readwrite"); t.objectStore("b").put(txt, id); t.oncomplete = t.onerror = r; });
+  } catch {}
 }
 async function bodyLoadAll() {
   try {
@@ -147,9 +150,12 @@ async function fetchArticle(id) {
 }
 // 같은 자료의 버전 글 묶기용 키: 작성자 + 버전/괄호/특수문자 뺀 제목
 function stem(t) {
+  // "제목 3화 - 부제" 처럼 회차 표시가 있으면 그 앞까지만 시리즈 이름으로
+  const ep = t.replace(/\[[^\]]*\]|【[^】]*】/g, " ").match(/^(.*?\S)\s*(\d+\s*(화|편|부|장|탄|회)|ep\.?\s*\d+|part\s*\d+|#\s*\d+)/i);
+  if (ep && ep[1].replace(/[^\p{L}\p{N}]/gu, "").length >= 2) t = ep[1];
   return t.toLowerCase()
     .replace(/\[[^\]]*\]|\([^)]*\)|【[^】]*】/g, " ")
-    .replace(/v?\d+(\.\d+)+[a-z]?|ver\.?\s*\d+|버전\s*\d+|\d+\s*차|업데이트|업뎃|수정|패치|update|fix(ed)?/gi, " ")
+    .replace(/v?\d+(\.\d+)+[a-z]?|ver\.?\s*\d+|버전\s*\d+|\d+\s*(차|화|편|부|장|탄|회|번째)|ep\.?\s*\d+|part\s*\d+|#\s*\d+|(^|\s)\d+(\s|$)|上|中|下|완결|최종|업데이트|업뎃|수정|패치|update|fix(ed)?/gi, " ")
     .replace(/[^\p{L}\p{N}]+/gu, "").slice(0, 30);
 }
 
@@ -252,7 +258,7 @@ const glows = (p, set = glowSet()) => set.has(normCat(p.c)) && (isBest(p) || (cf
 function groups() {
   const map = new Map();
   for (const p of Object.values(posts)) {
-    const k = ui.group ? `${p.a}|${stem(p.t) || p.id}` : String(p.id);
+    const k = ui.group ? seriesKey(p) : String(p.id);
     let g = map.get(k);
     if (!g) map.set(k, g = { k, ps: [] });
     g.ps.push(p);
@@ -342,14 +348,29 @@ button,input,select{font:inherit;color:inherit}
 .bd{flex:1;overflow:auto;padding:8px 10px 20px}
 .it{display:grid;grid-template-columns:28px 1fr auto;gap:2px 8px;padding:10px 8px;border-bottom:1px solid var(--bd);align-items:start}
 .it:hover{background:var(--sf)}
-.it.glow{border:2px solid #f5c400;border-radius:10px;margin:4px 0;animation:asglow 1.6s ease-in-out infinite}
-@keyframes asglow{0%,100%{box-shadow:0 0 0 0 rgba(245,196,0,0)}50%{box-shadow:0 0 12px 2px rgba(245,196,0,.75)}}
-@media(prefers-reduced-motion:reduce){.it.glow{animation:none}}
 .pv{grid-column:2;font-size:12.5px;color:var(--tx2);overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-all}
 .b.dl{background:#e3f4ea;color:#1d6b43}
 .b.gone{background:#fde2e0;color:#a3261c}
 .w.dark .b.dl{background:#0f3a26;color:#8fe0b5}
 .w.dark .b.gone{background:#4a1714;color:#ffb3ab}
+.sbtn{grid-column:2;justify-self:start;border:1px solid var(--bd);background:var(--sf2);border-radius:8px;padding:3px 10px;font-size:12.5px;cursor:pointer;margin-top:2px}
+.sbtn:hover{border-color:var(--ac);color:var(--ac)}
+.ser{grid-column:2;list-style:none;margin:6px 0 2px;padding:0;border-left:2px solid var(--bd)}
+.ser li{display:grid;grid-template-columns:28px 1fr;gap:0 6px;padding:5px 6px;font-size:13px}
+.ser li:hover{background:var(--sf2)}
+.ser .no{grid-row:1/4;text-align:right;color:var(--tx2);font-variant-numeric:tabular-nums}
+.ser a{color:var(--tx);text-decoration:none}.ser a:hover{color:var(--ac);text-decoration:underline}
+.ser .rd a{color:var(--tx2)}
+.ser .cur{background:var(--acb)}.ser .cur a{font-weight:600}
+.ser .sm,.ser .sp{grid-column:2;font-size:11.5px;color:var(--tx2)}
+.ser .sp{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nav{position:fixed;left:50%;transform:translateX(-50%);bottom:16px;z-index:2147483645;display:flex;align-items:center;gap:2px;background:var(--sf);border:1px solid var(--bd);border-radius:999px;padding:4px;box-shadow:0 4px 16px rgba(0,0,0,.2);font-size:13px;max-width:calc(100% - 120px)}
+.nav a,.nav button{border:0;background:transparent;color:var(--tx);padding:6px 12px;border-radius:999px;cursor:pointer;text-decoration:none;white-space:nowrap}
+.nav a:hover,.nav button:hover{background:var(--sf2)}
+.nav .dis{opacity:.35;pointer-events:none}
+.nav .mid{font-weight:600}
+.spop{position:fixed;left:50%;transform:translateX(-50%);bottom:64px;z-index:2147483645;width:min(560px,calc(100% - 20px));max-height:60vh;overflow:auto;background:var(--bg);border:1px solid var(--bd);border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.25);padding:8px 10px}
+.spop .h{font-weight:600;padding:4px 4px 6px;font-size:13px}
 .b.best{background:#fff3c4;color:#7a5a00}
 .fav{border:0;background:transparent;cursor:pointer;font-size:16px;color:var(--tx2);padding:0;line-height:1.3}
 .fav.on{color:var(--star)}
@@ -375,6 +396,7 @@ details a{color:var(--tx2)}
 </style>
 <div class="w">
   <button class="fab" id="fab" title="자료 검색 (Alt+S)">🔎 자료</button>
+  <div id="snav"></div>
   <div class="ov" id="ov" hidden>
     <div class="pn">
       <div class="hd">
@@ -438,6 +460,16 @@ function snippet(b, ws) {   // 검색어 주변 본문, 없으면 앞부분
   const st = Math.max(0, at - 40), part = b.slice(st, st + 160).replace(/\n+/g, " · ");
   return (st ? "…" : "") + hl(part, ws);
 }
+const openSeries = new Set();
+function seriesList(ps, ws = [], cur = 0) {   // 오래된 글 → 최신 글 순서, 회차 번호
+  const asc = [...ps].sort((a, b) => a.id - b.id);
+  return `<ol class="ser">${asc.map((p, i) => `<li class="${p.id === cur ? "cur" : ""}${p.read ? " rd" : ""}">
+    <span class="no">${i + 1}</span>
+    <a href="${url(p.id)}"${cur ? "" : ` target="_blank" rel="noopener"`}>${hl(p.t, ws)}</a>
+    <span class="sm">${isBest(p) ? "🏅 " : ""}${p.read ? "✓ " : ""}추천 ${p.r} · 댓글 ${p.cm} · ${ago(Date.parse(p.d))}${p.dl?.length ? " · 📎" : ""}</span>
+    ${bodies.get(p.id) ? `<span class="sp">${esc(bodies.get(p.id).slice(0, 90).replace(/\n+/g, " "))}</span>` : ""}
+  </li>`).join("")}</ol>`;
+}
 function ago(ts) {
   if (!ts) return "";
   const m = (Date.now() - ts) / 6e4;
@@ -485,13 +517,13 @@ function render() {
   if (!rs.length) { L.innerHTML = `<div class="empty">결과가 없어요. 필터를 풀거나 다른 단어로 찾아보세요.</div>`; return; }
   const hot = ui.sort === "rate" ? "r" : ui.sort === "cm" ? "cm" : ui.sort === "view" ? "v" : "";
   L.innerHTML = `<div style="font-size:12px;color:var(--tx2);padding:2px 8px 6px">${rs.length.toLocaleString()}개</div>` + rs.slice(0, shown).map(g => `
-    <div class="it${g.glow ? " glow" : ""}">
+    <div class="it">
       <button class="fav${favs.has(g.id) ? " on" : ""}" data-fav="${g.id}">${favs.has(g.id) ? "★" : "☆"}</button>
       <a class="tt" href="${url(g.id)}" target="_blank" rel="noopener">${hl(g.t, ws)}</a>
       <div class="nums"><span class="${hot === "r" ? "hot" : ""}">추천 <b>${g.r}</b></span><span class="${hot === "cm" ? "hot" : ""}">댓글 <b>${g.cm}</b></span><span class="${hot === "v" ? "hot" : ""}">조회 <b>${g.v.toLocaleString()}</b></span></div>
       <div class="mt">${g.gone ? `<span class="b gone">삭제됨</span>` : ""}${g.dl.length ? `<span class="b dl" title="${esc(g.dl.join(", "))}">📎 ${esc(g.dl.join("·"))}</span>` : ""}${g.best ? `<span class="b best">🏅 개념글</span>` : ""}${g.pl ? `<span class="b pl">${esc(g.pl)}</span>` : ""}<span class="b">${esc(g.ty)}</span>${g.f.map(f => `<span>#${esc(f)}</span>`).join("")}<span>· ${esc(g.a.split("#")[0])}</span><span>· ${ago(g.ts)}</span></div>
       ${g.body ? `<div class="pv">${snippet(g.body, ws)}</div>` : ""}
-      ${g.ps.length > 1 ? `<details><summary>버전별 글 ${g.ps.length}개</summary><ol>${g.ps.map(p => `<li><a href="${url(p.id)}" target="_blank" rel="noopener">${hl(p.t, ws)}</a> · ${ago(Date.parse(p.d))} · 추천 ${p.r}</li>`).join("")}</ol></details>` : ""}
+      ${g.ps.length > 1 ? `<button class="sbtn" data-series="${esc(g.k)}">📚 시리즈 ${g.ps.length}편${g.ps.some(p => p.read) ? ` · ${g.ps.filter(p => p.read).length}편 읽음` : ""} ${openSeries.has(g.k) ? "▲" : "▼"}</button>${openSeries.has(g.k) ? seriesList(g.ps, ws) : ""}` : ""}
     </div>`).join("") + (rs.length > shown ? `<button class="btn more" data-act="more">더 보기 (${(rs.length - shown).toLocaleString()}개 남음)</button>` : "");
 }
 
@@ -580,6 +612,8 @@ $("#reset").onclick = () => {
   posts = {}; meta = { last: 0, fullPage: 0, fullDone: false }; save(K.posts, posts); save(K.meta, meta); render();
 };
 root.addEventListener("click", e => {
+  const sb = e.target.closest("[data-series]");
+  if (sb) { const k = sb.dataset.series; openSeries.has(k) ? openSeries.delete(k) : openSeries.add(k); render(); return; }
   const t = e.target.closest("[data-k],[data-period],[data-fav],[data-act]");
   if (!t) return;
   if (t.dataset.k) { ui[t.dataset.k] = ui[t.dataset.k] === t.dataset.v ? "" : t.dataset.v; }
@@ -618,8 +652,9 @@ bodyLoadAll().then(async () => {
           d: document.querySelector(".article-head time, .article-info time")?.getAttribute("datetime") || "", cm: 0, v: 0, r: 0 };
       }
       await saveArticle(artId, a);
-      save(K.posts, posts);
     }
+    if (posts[artId]) { posts[artId].read = 1; save(K.posts, posts); }
+    seriesNav();
   }
   if (meta.rulesVer !== RULES_VER) {          // 분류 규칙이 바뀐 버전에서만 한 번 전체 재분류
     Object.values(posts).forEach(classify);
@@ -627,6 +662,22 @@ bodyLoadAll().then(async () => {
   }
   markPage(); render();
 });
+
+/* ---------- 글 페이지 하단 시리즈 내비게이터 ---------- */
+function seriesNav() {
+  const me = posts[artId]; if (!me) return;
+  const k = seriesKey(me);
+  const ps = Object.values(posts).filter(p => seriesKey(p) === k).sort((a, b) => a.id - b.id);
+  if (ps.length < 2) return;
+  W.classList.toggle("dark", ui.theme === "dark" || (ui.theme === "auto" && matchMedia("(prefers-color-scheme: dark)").matches));
+  const i = ps.findIndex(p => p.id === artId), prev = ps[i - 1], next = ps[i + 1];
+  $("#snav").innerHTML = `<div class="nav">
+    <a class="${prev ? "" : "dis"}" href="${prev ? url(prev.id) : "#"}" title="${esc(prev?.t || "")}">◀ 이전편</a>
+    <button class="mid" id="sopen">📚 ${i + 1} / ${ps.length}</button>
+    <a class="${next ? "" : "dis"}" href="${next ? url(next.id) : "#"}" title="${esc(next?.t || "")}">다음편 ▶</a>
+  </div><div class="spop" id="spop" hidden><div class="h">시리즈 · ${esc(me.a.split("#")[0])}</div>${seriesList(ps, [], artId)}</div>`;
+  $("#sopen").onclick = () => { const p = $("#spop"); p.hidden = !p.hidden; if (!p.hidden) p.querySelector(".cur")?.scrollIntoView({ block: "center" }); };
+}
 
 /* ---------- 아카 목록 페이지에서도 해당 탭 개념글을 노란 테두리로 반짝 ---------- */
 const pageStyle = document.createElement("style");
