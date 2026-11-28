@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         아카 AI채팅 자료 검색기
 // @namespace    arca-search
-// @version      1.1.0
+// @version      1.2.0
 // @description  arca.live/b/characterai 글 목록을 직접 모아서 분류·검색·정렬(추천/댓글/조회/최신)하고, 들어올 때마다 새 글을 자동으로 반영합니다.
 // @match        https://arca.live/b/characterai*
 // @run-at       document-idle
@@ -28,6 +28,7 @@ const DEF = {
   fullMaxPages: 300,  // 전체 수집 시 최대 페이지
   pageSize: 60,       // 한 번에 보여줄 결과 수
   glowCats: "연구소,자료,에셋/모듈봇,AI봇,프롬",  // 이 탭(말머리)의 개념글은 노란 테두리로 반짝임
+  bodyPerRun: 30,     // 자동 업데이트 1번에 본문을 새로 가져올 최대 글 수 (자료성 탭·개념글만)
   glowRate: 0,        // 0보다 크면: 위 탭에서 추천이 이 수 이상인 글도 반짝임
 };
 
@@ -39,7 +40,7 @@ const cfg = Object.assign({}, DEF, load(K.cfg, {}));
 let posts = load(K.posts, {});          // id -> post
 let meta = load(K.meta, { last: 0, fullPage: 0, fullDone: false });
 let favs = new Set(load(K.fav, []));
-const ui = Object.assign({ q: "", sort: "new", period: "all", ty: "", pl: "", group: true, favOnly: false, bestOnly: false, theme: "auto" }, load(K.ui, {}));
+const ui = Object.assign({ q: "", sort: "new", period: "all", ty: "", pl: "", group: true, favOnly: false, bestOnly: false, dlOnly: false, theme: "auto" }, load(K.ui, {}));
 const saveUi = () => save(K.ui, ui);
 
 /* ============================== 분류 규칙 ============================== */
@@ -72,10 +73,73 @@ const FEATS = [
 ];
 function classify(p) {
   const s = `${p.c || ""} ${p.t}`;
-  p.ty = (TYPES.find(([, r]) => r.test(s)) || ["기타"])[0];
-  p.pl = (PLATS.find(([, r]) => r.test(s)) || [""])[0];
-  p.f = FEATS.filter(([, r]) => r.test(s)).map(([n]) => n);
+  const body = (bodies.get(p.id) || "").slice(0, 1500);     // 제목 우선, 제목으로 안 되면 본문
+  const pick = (L, d) => (L.find(([, r]) => r.test(s)) || (body && L.find(([, r]) => r.test(body))) || [d])[0];
+  p.ty = pick(TYPES, "기타");
+  p.pl = pick(PLATS, "");
+  p.f = FEATS.filter(([, r]) => r.test(s) || (body && r.test(body))).map(([n]) => n);
   return p;
+}
+
+/* ============================== 본문 (IndexedDB) ============================== */
+const bodies = new Map();   // id -> 본문 텍스트(앞부분)
+const BODY_MAX = 3000;
+function idb() {
+  return idb.p || (idb.p = new Promise((res, rej) => {
+    const r = indexedDB.open("arca-search-body", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("b");
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  }));
+}
+async function bodyPut(id, txt) {
+  bodies.set(id, txt);
+  const d = await idb();
+  await new Promise(r => { const t = d.transaction("b", "readwrite"); t.objectStore("b").put(txt, id); t.oncomplete = t.onerror = r; });
+}
+async function bodyLoadAll() {
+  try {
+    const d = await idb();
+    await new Promise(r => {
+      const q = d.transaction("b").objectStore("b").openCursor();
+      q.onsuccess = () => { const c = q.result; if (!c) return r(); bodies.set(+c.key, c.value); c.continue(); };
+      q.onerror = r;
+    });
+  } catch {}
+}
+const DL_EXT = /\.(charx|risum|risup|risupreset|risurealm|json|js|css|zip|7z|rar|txt|lua)(\?|#|$)/i;
+const DL_HOST = /(github\.com|gist\.github|raw\.githubusercontent|drive\.google|docs\.google|mega\.nz|huggingface\.co|realm\.risuai|chub\.ai|dropbox\.com|pixeldrain|catbox\.moe|mediafire)/i;
+function realHref(h) {   // 아카 외부링크 경유 주소 풀기
+  try { const u = new URL(h, location.origin); if (/unsafelink/.test(u.hostname)) return decodeURIComponent(u.pathname.slice(1) + u.search); return u.href; } catch { return h; }
+}
+function parseArticle(doc) {
+  const el = doc.querySelector(".article-body .article-content, .fr-view.article-content, .article-content, .article-body");
+  if (!el) return null;
+  const c = el.cloneNode(true);
+  c.querySelectorAll("br,p,div,li,h1,h2,h3,h4,tr").forEach(n => n.append("\n"));
+  const txt = c.textContent.replace(/[ \t\u00a0]+/g, " ").replace(/\n\s*\n+/g, "\n").trim().slice(0, BODY_MAX);
+  const dl = new Set();
+  el.querySelectorAll("a[href]").forEach(a => {
+    const h = realHref(a.getAttribute("href")), t = a.textContent || "";
+    if (DL_EXT.test(h) || DL_EXT.test(t)) dl.add("파일");
+    const m = h.match(DL_HOST); if (m) dl.add(m[1].replace(/\\/g, "").split(".")[0].replace("raw", "github").replace("docs", "drive"));
+  });
+  if (/\.(charx|risum|risup|risupreset)\b/i.test(txt)) dl.add("파일");
+  return { txt, dl: [...dl] };
+}
+async function saveArticle(id, a) {
+  if (!posts[id]) return;
+  await bodyPut(id, a.txt);
+  Object.assign(posts[id], { hb: 1, dl: a.dl, gone: 0 });
+  classify(posts[id]);
+}
+async function fetchArticle(id) {
+  const res = await fetch(`${BOARD_PATH}/${id}`, { credentials: "include" });
+  if (res.status === 404 || res.status === 410) { posts[id].gone = 1; posts[id].hb = 1; return; }
+  if (!res.ok) throw new Error(`본문 HTTP ${res.status}`);
+  const html = await res.text();
+  const a = parseArticle(new DOMParser().parseFromString(html, "text/html"));
+  if (!a) { if (/삭제된 게시물|존재하지 않는/.test(html)) { posts[id].gone = 1; posts[id].hb = 1; return; } throw new Error("본문을 못 읽었어요 (차단됐거나 페이지 구조가 바뀜)"); }
+  await saveArticle(id, a);
 }
 // 같은 자료의 버전 글 묶기용 키: 작성자 + 버전/괄호/특수문자 뺀 제목
 function stem(t) {
@@ -153,6 +217,16 @@ async function sync(mode) {   // mode: "auto" | "full"
       await sleep(cfg.delayMs + Math.random() * 500);
     }
    }
+    // 자료성 탭 + 개념글 본문 (최신 글부터)
+    const set = glowSet();
+    const q = Object.values(posts).filter(p => !p.hb && (p.best || set.has(normCat(p.c)))).sort((a, b) => b.id - a.id);
+    const lim = mode === "full" ? q.length : Math.min(q.length, cfg.bodyPerRun);
+    for (let i = 0; i < lim && !stopReq; i++) {
+      await fetchArticle(q[i].id);
+      if (i % 5 === 4 || i === lim - 1) save(K.posts, posts);
+      setStatus(`본문 ${i + 1}/${lim}${q.length > lim ? ` (남은 ${q.length - lim}개는 다음에)` : ""}`);
+      await sleep(cfg.delayMs + Math.random() * 500);
+    }
   } catch (e) { err = e; }
   meta.last = Date.now(); save(K.meta, meta); save(K.posts, posts);
   busy = false; markPage();
@@ -185,7 +259,9 @@ function groups() {
       d: top.d, ts: Date.parse(top.d) || 0,
       r: g.ps.reduce((s, p) => s + p.r, 0), cm: g.ps.reduce((s, p) => s + p.cm, 0), v: g.ps.reduce((s, p) => s + p.v, 0),
     });
-    g.hay = (g.ps.map(p => p.t).join(" ") + ` ${g.a} ${g.c} ${g.ty} ${g.pl} ${g.f.join(" ")}`).toLowerCase();
+    g.dl = [...new Set(g.ps.flatMap(p => p.dl || []))]; g.gone = g.ps.every(p => p.gone);
+    g.body = bodies.get(top.id) || bodies.get(g.ps.find(p => bodies.has(p.id))?.id) || "";
+    g.hay = (g.ps.map(p => p.t + " " + (bodies.get(p.id) || "")).join(" ") + ` ${g.a} ${g.c} ${g.ty} ${g.pl} ${g.f.join(" ")}`).toLowerCase();
   }
   return [...map.values()];
 }
@@ -202,7 +278,7 @@ function results() {
   const since = PERIODS[ui.period] ? Date.now() - PERIODS[ui.period] * DAY : 0;
   let gs = groups().filter(g =>
     (!since || g.ts >= since) && (!ui.ty || g.ty === ui.ty) && (!ui.pl || g.pl === ui.pl) &&
-    (!ui.favOnly || favs.has(g.id)) && (!ui.bestOnly || g.best) && !P.not.some(w => g.hay.includes(w)));
+    (!ui.favOnly || favs.has(g.id)) && (!ui.bestOnly || g.best) && (!ui.dlOnly || g.dl.length) && !P.not.some(w => g.hay.includes(w)));
   if (P.any.length) {
     gs = gs.map(g => {
       let s = 0;
@@ -261,6 +337,11 @@ button,input,select{font:inherit;color:inherit}
 .it.glow{border:2px solid #f5c400;border-radius:10px;margin:4px 0;animation:asglow 1.6s ease-in-out infinite}
 @keyframes asglow{0%,100%{box-shadow:0 0 0 0 rgba(245,196,0,0)}50%{box-shadow:0 0 12px 2px rgba(245,196,0,.75)}}
 @media(prefers-reduced-motion:reduce){.it.glow{animation:none}}
+.pv{grid-column:2;font-size:12.5px;color:var(--tx2);overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-all}
+.b.dl{background:#e3f4ea;color:#1d6b43}
+.b.gone{background:#fde2e0;color:#a3261c}
+.w.dark .b.dl{background:#0f3a26;color:#8fe0b5}
+.w.dark .b.gone{background:#4a1714;color:#ffb3ab}
 .b.best{background:#fff3c4;color:#7a5a00}
 .fav{border:0;background:transparent;cursor:pointer;font-size:16px;color:var(--tx2);padding:0;line-height:1.3}
 .fav.on{color:var(--star)}
@@ -300,6 +381,7 @@ details a{color:var(--tx2)}
           <div class="seg" id="period"></div>
           <button class="chip" id="group" title="같은 작성자의 버전별 글을 하나로 묶기">버전 묶기</button>
           <button class="chip" id="bestOnly" title="개념글(추천 많이 받아 개념글로 올라간 글)만">🏅 개념글만</button>
+          <button class="chip" id="dlOnly" title="본문에 파일·다운로드 링크가 있는 글만">📎 다운로드 있음</button>
           <button class="chip" id="favOnly">★ 즐겨찾기</button>
           <span class="st" id="st"></span>
           <button class="btn" id="sync" title="새 글 가져오기">↻ 업데이트</button>
@@ -313,6 +395,7 @@ details a{color:var(--tx2)}
               <label>요청 간격(ms)</label><input type="number" data-cfg="delayMs">
               <label>전체 수집 최대 쪽수</label><input type="number" data-cfg="fullMaxPages">
               <label>반짝임: 탭(쉼표로 구분)</label><input type="text" data-cfg="glowCats" style="width:220px">
+              <label>본문 가져오기: 1회 최대 글 수</label><input type="number" data-cfg="bodyPerRun">
               <label>반짝임: 추천 N 이상도 (0=개념글만)</label><input type="number" data-cfg="glowRate">
             </div>
             <div class="row" style="flex-direction:column;align-items:stretch">
@@ -337,6 +420,12 @@ function hl(t, ws) {
   if (!ws.length) return esc(t);
   const re = new RegExp(`(${ws.map(escRe).join("|")})`, "gi");
   return t.split(re).map((x, i) => i % 2 ? `<mark>${esc(x)}</mark>` : esc(x)).join("");
+}
+function snippet(b, ws) {   // 검색어 주변 본문, 없으면 앞부분
+  const low = b.toLowerCase(); let at = -1;
+  for (const w of ws) { const i = low.indexOf(w); if (i >= 0 && (at < 0 || i < at)) at = i; }
+  const st = Math.max(0, at - 40), part = b.slice(st, st + 160).replace(/\n+/g, " · ");
+  return (st ? "…" : "") + hl(part, ws);
 }
 function ago(ts) {
   if (!ts) return "";
@@ -371,6 +460,7 @@ function render() {
   $("#group").classList.toggle("on", ui.group);
   $("#favOnly").classList.toggle("on", ui.favOnly);
   $("#bestOnly").classList.toggle("on", ui.bestOnly);
+  $("#dlOnly").classList.toggle("on", ui.dlOnly);
   $("#sort").innerHTML = Object.entries(SORTS).map(([v, l]) => `<option value="${v}"${ui.sort === v ? " selected" : ""}>${l}</option>`).join("");
   paintStatus();
   const ws = parseQ(ui.q.trim()).any;
@@ -386,7 +476,8 @@ function render() {
       <button class="fav${favs.has(g.id) ? " on" : ""}" data-fav="${g.id}">${favs.has(g.id) ? "★" : "☆"}</button>
       <a class="tt" href="${url(g.id)}" target="_blank" rel="noopener">${hl(g.t, ws)}</a>
       <div class="nums"><span class="${hot === "r" ? "hot" : ""}">추천 <b>${g.r}</b></span><span class="${hot === "cm" ? "hot" : ""}">댓글 <b>${g.cm}</b></span><span class="${hot === "v" ? "hot" : ""}">조회 <b>${g.v.toLocaleString()}</b></span></div>
-      <div class="mt">${g.best ? `<span class="b best">🏅 개념글</span>` : ""}${g.pl ? `<span class="b pl">${esc(g.pl)}</span>` : ""}<span class="b">${esc(g.ty)}</span>${g.f.map(f => `<span>#${esc(f)}</span>`).join("")}<span>· ${esc(g.a.split("#")[0])}</span><span>· ${ago(g.ts)}</span></div>
+      <div class="mt">${g.gone ? `<span class="b gone">삭제됨</span>` : ""}${g.dl.length ? `<span class="b dl" title="${esc(g.dl.join(", "))}">📎 ${esc(g.dl.join("·"))}</span>` : ""}${g.best ? `<span class="b best">🏅 개념글</span>` : ""}${g.pl ? `<span class="b pl">${esc(g.pl)}</span>` : ""}<span class="b">${esc(g.ty)}</span>${g.f.map(f => `<span>#${esc(f)}</span>`).join("")}<span>· ${esc(g.a.split("#")[0])}</span><span>· ${ago(g.ts)}</span></div>
+      ${g.body ? `<div class="pv">${snippet(g.body, ws)}</div>` : ""}
       ${g.ps.length > 1 ? `<details><summary>버전별 글 ${g.ps.length}개</summary><ol>${g.ps.map(p => `<li><a href="${url(p.id)}" target="_blank" rel="noopener">${hl(p.t, ws)}</a> · ${ago(Date.parse(p.d))} · 추천 ${p.r}</li>`).join("")}</ol></details>` : ""}
     </div>`).join("") + (rs.length > shown ? `<button class="btn more" data-act="more">더 보기 (${(rs.length - shown).toLocaleString()}개 남음)</button>` : "");
 }
@@ -407,6 +498,7 @@ $("#sort").onchange = e => { ui.sort = e.target.value; saveUi(); render(); };
 $("#group").onclick = () => { ui.group = !ui.group; saveUi(); render(); };
 $("#favOnly").onclick = () => { ui.favOnly = !ui.favOnly; saveUi(); render(); };
 $("#bestOnly").onclick = () => { ui.bestOnly = !ui.bestOnly; saveUi(); render(); };
+$("#dlOnly").onclick = () => { ui.dlOnly = !ui.dlOnly; saveUi(); render(); };
 $("#sync").onclick = () => sync("auto");
 $("#menu").onclick = () => {
   const s = $("#settings"); s.hidden = !s.hidden;
@@ -450,6 +542,27 @@ if (/^\/b\/characterai\/?$/.test(location.pathname)) {
   upsert(here);
   save(K.posts, posts);
 }
+
+/* ---------- 글을 열면 본문을 바로 저장 (추가 요청 없음) ---------- */
+const artId = num((location.pathname.match(/^\/b\/characterai\/(\d+)/) || [])[1]);
+bodyLoadAll().then(async () => {
+  if (artId) {
+    const a = parseArticle(document);
+    if (a) {
+      if (!posts[artId]) {   // 목록에서 못 본 글이면 글 페이지에서 기본 정보 채움
+        const tt = document.querySelector(".article-head .title, .title-row .title");
+        const badge = document.querySelector(".article-head .badge, .title-row .badge");
+        if (tt) posts[artId] = { id: artId, t: tt.textContent.replace(/\s+/g, " ").trim().replace((badge?.textContent || "\u0000").trim(), "").trim(),
+          c: (badge?.textContent || "").trim(), a: (document.querySelector(".article-head .user-info, .member-info")?.textContent || "").trim(),
+          d: document.querySelector(".article-head time, .article-info time")?.getAttribute("datetime") || "", cm: 0, v: 0, r: 0 };
+      }
+      await saveArticle(artId, a);
+      save(K.posts, posts);
+    }
+  }
+  Object.values(posts).forEach(classify);   // 본문 반영해서 재분류
+  markPage(); render();
+});
 
 /* ---------- 아카 목록 페이지에서도 해당 탭 개념글을 노란 테두리로 반짝 ---------- */
 const pageStyle = document.createElement("style");
