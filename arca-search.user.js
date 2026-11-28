@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         아카 AI채팅 자료 검색기
 // @namespace    arca-search
-// @version      1.5.0
+// @version      1.6.0
 // @description  arca.live/b/characterai 글 목록을 직접 모아서 분류·검색·정렬(추천/댓글/조회/최신)하고, 들어올 때마다 새 글을 자동으로 반영합니다.
 // @match        https://arca.live/b/characterai*
 // @run-at       document-idle
@@ -9,7 +9,7 @@
 // @grant        GM_setValue
 // @grant        GM_deleteValue
 // @grant        GM_registerMenuCommand
-// @require      https://raw.githubusercontent.com/Pyser08/arca-search/main/seed.js?v=2026-11-18-4140
+// @require      https://raw.githubusercontent.com/Pyser08/arca-search/main/seed.js?v=2026-11-28-4140-7248
 // @noframes
 // @homepageURL  https://github.com/Pyser08/arca-search
 // @updateURL    https://raw.githubusercontent.com/Pyser08/arca-search/main/arca-search.user.js
@@ -28,7 +28,7 @@ const DEF = {
   delayMs: 1500,      // 페이지 요청 간격 (너무 줄이면 아카에서 막힘)
   fullMaxPages: 300,  // 전체 수집 시 최대 페이지
   pageSize: 60,       // 한 번에 보여줄 결과 수
-  glowCats: "연구소,자료,에셋/모듈봇,AI봇,프롬",  // 이 탭(말머리)의 개념글은 노란 테두리로 반짝임
+  glowCats: "연구소,자료,에셋·모듈봇,AI봇,프롬",  // 이 탭(말머리)의 개념글은 노란 테두리로 반짝임
   bodyPerRun: 30,     // 자동 업데이트 1번에 본문을 새로 가져올 최대 글 수 (자료성 탭·개념글만)
   bestRate: 14,       // 추천이 이 수 이상이면 개념글로 취급 (0=끔)
   glowRate: 0,        // 0보다 크면: 위 탭에서 추천이 이 수 이상인 글도 반짝임
@@ -78,7 +78,7 @@ const FEATS = [
   ["Gemini", /gemini|제미니|제미나이/i], ["Claude", /claude|클로드|opus|sonnet/i],
   ["GPT", /\bgpt|openai|챗지피티/i], ["DeepSeek", /deepseek|딥시크/i],
 ];
-const RULES_VER = 2;
+const RULES_VER = 3;
 const seriesKey = p => p.sg ? `s${p.sg}` : `${p.a}|${stem(p.t) || p.id}`;   // TYPES/PLATS/FEATS 고치면 올리기
 function classify(p) {
   const s = `${p.c || ""} ${p.t}`;
@@ -230,7 +230,7 @@ async function sync(mode) {   // mode: "auto" | "full"
   const cutoff = Date.now() - cfg.refreshDays * 864e5;
   let added = 0, err = null;
   try {
-   for (const best of [false, true]) {          // 일반 목록 → 개념글 목록
+   for (const best of [false]) {   // 개념글 목록(mode=best)은 아카가 일반 목록을 돌려줘서 안 씀 — 개념글은 추천 수로 판단
     const pk = best ? "bestPage" : "fullPage";
     let page = mode === "full" ? Math.max(1, meta[pk] || 1) : 1;
     for (; page <= cfg.fullMaxPages && !stopReq; page++) {
@@ -273,7 +273,7 @@ async function sync(mode) {   // mode: "auto" | "full"
 const DAY = 864e5;
 const PERIODS = { all: 0, w: 7, m: 30, q: 90, y: 365 };
 const SORTS = { new: "최신순", rate: "추천순", cm: "댓글순", view: "조회순", rel: "관련도순" };
-const normCat = s => String(s || "").replace(/\s+/g, "").toLowerCase();
+const normCat = s => String(s || "").replace(/[\s·・ㆍ\/]+/g, "").toLowerCase();   // "에셋·모듈봇" = "에셋/모듈봇"
 const glowSet = () => new Set(String(cfg.glowCats).split(",").map(normCat).filter(Boolean));
 // 기본 데이터 글은 추천이 시리즈 합계라 글 수(sn)로 나눠서 판단
 const isBest = p => !!p.best || (cfg.bestRate > 0 && p.r / (p.sn || 1) >= cfg.bestRate);
@@ -656,7 +656,6 @@ try { GM_registerMenuCommand("자료 검색 열기", open); GM_registerMenuComma
 /* ---------- 지금 보는 목록 페이지는 요청 없이 바로 반영 ---------- */
 if (/^\/b\/characterai\/?$/.test(location.pathname)) {
   const here = parseList(document.documentElement.outerHTML).list;
-  if (new URLSearchParams(location.search).get("mode") === "best") here.forEach(p => { p.best = true; });
   upsert(here);
   save(K.posts, posts);
 }
@@ -680,8 +679,9 @@ bodyLoadAll().then(async () => {
     seriesNav();
   }
   applySeed();
-  if (meta.rulesVer !== RULES_VER) {          // 분류 규칙이 바뀐 버전에서만 한 번 전체 재분류
+  if ((meta.rulesVer || 0) !== RULES_VER) {          // 분류 규칙이 바뀐 버전에서만 한 번 전체 재분류
     Object.values(posts).forEach(p => {
+      if (meta.rulesVer < 3) delete p.best;   // 예전 버전이 일반 목록 글을 개념글로 잘못 표시한 것 지움
       const b = bodies.get(p.id);
       if (b) p.dl = [...new Set([...(p.dl || []), ...dlFrom(b.match(URL_RE) || [], b)])];   // 저장된 본문에서 링크 다시 찾기
       classify(p);
@@ -696,15 +696,22 @@ function applySeed() {
   const S = typeof ARCA_SEED !== "undefined" ? ARCA_SEED : window.ARCA_SEED;
   if (!S || meta.seedVer === S.ver) return;
   let n = 0;
+  for (const [id, t, c, a, d, cm, v, r] of S.p || []) {   // 글 단위 실제 데이터 (먼저)
+    const o = posts[id];
+    if (o && !o.tu && !o.seed && o.a) continue;              // 직접 모은 글이 있으면 그대로
+    if (!o) n++;
+    posts[id] = Object.assign(o || {}, { id, t, c, a, d, cm, v, r, tu: 0, sn: 0, seed: 1 });
+  }
   for (const [sg, t, ty, pl, f, d0, d1, r, ids] of S.g) {
     const last = Math.max(...ids);
     for (const id of ids) {
       const seed = { sg, sty: ty, spl: pl, sf: f ? f.split(" ") : [] };
-      if (posts[id]) { Object.assign(posts[id], seed); classify(posts[id]); continue; }   // 이미 모은 글은 수치 유지, 분류·시리즈만
+      if (posts[id]) { Object.assign(posts[id], seed); continue; }   // 이미 있는 글은 수치 유지, 분류·시리즈만
       posts[id] = classify(Object.assign({ id, t, c: "", a: "", d: id === last ? d1 : d0, cm: 0, v: 0, r: id === last ? r : 0, sn: id === last ? ids.length : 0, seed: 1, tu: id === last ? 0 : 1 }, seed));
       n++;
     }
   }
+  Object.values(posts).forEach(p => { if (p.seed) classify(p); });
   meta.seedVer = S.ver; save(K.posts, posts); save(K.meta, meta);
   setStatus(`기본 데이터 ${n.toLocaleString()}개 글을 추가했어요 (${S.built} 기준)`);
 }
