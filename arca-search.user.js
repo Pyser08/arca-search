@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         아카 AI채팅 자료 검색기
 // @namespace    arca-search
-// @version      1.2.2
+// @version      1.2.3
 // @description  arca.live/b/characterai 글 목록을 직접 모아서 분류·검색·정렬(추천/댓글/조회/최신)하고, 들어올 때마다 새 글을 자동으로 반영합니다.
 // @match        https://arca.live/b/characterai*
 // @run-at       document-idle
@@ -409,7 +409,9 @@ details a{color:var(--tx2)}
               <button class="btn" id="stop">수집 멈추기</button>
               <button class="btn" id="export">JSON 내보내기</button>
               <button class="btn" id="theme">테마 전환</button>
+              <button class="btn" id="diag">진단 정보 복사</button>
               <button class="btn" id="reset">데이터 초기화</button>
+              <textarea id="diagOut" hidden readonly style="width:100%;height:140px;font:11px monospace"></textarea>
             </div>
           </div>
         </div>
@@ -448,7 +450,7 @@ function paintStatus() {
   const el = $("#st"); if (!el) return;
   const n = Object.keys(posts).length;
   el.className = "st" + (statusErr ? " err" : "");
-  el.textContent = statusMsg || (n ? `글 ${n.toLocaleString()}개 · ${meta.last ? ago(meta.last) + " 업데이트" : ""}` : "");
+  el.textContent = statusMsg || (n ? `글 ${n.toLocaleString()}개 · 개념글 ${Object.values(posts).filter(p => p.best).length}개 · 본문 ${bodies.size}개 · ${meta.last ? ago(meta.last) + " 업데이트" : ""}` : "");
 }
 function chips(el, key, all, counts) {
   el.innerHTML = [["", "전체"], ...all.map(x => [x, x])].map(([v, l]) =>
@@ -519,6 +521,28 @@ $("#theme").onclick = () => { ui.theme = { auto: "dark", dark: "light", light: "
 $("#export").onclick = () => {
   const blob = new Blob([JSON.stringify({ built: new Date().toISOString(), posts: Object.values(posts) })], { type: "application/json" });
   const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `arca-${BOARD}-${new Date().toISOString().slice(0, 10)}.json`; a.click();
+};
+$("#diag").onclick = async () => {
+  const P = Object.values(posts), cats = {};
+  P.forEach(p => { cats[p.c || "(없음)"] = (cats[p.c || "(없음)"] || 0) + 1; });
+  const rows = document.querySelectorAll("a.vrow.column, div.vrow.column");
+  let bestTest = "";
+  try {
+    const r = await fetch(`${BOARD_PATH}?mode=best`, { credentials: "include" });
+    const h = await r.text(), l = parseList(h).list;
+    bestTest = `HTTP ${r.status}, 읽은 글 ${l.length}개, 첫 글 ${l[0] ? l[0].id + " " + l[0].t : "-"}, 최종주소 ${r.url}`;
+    if (!l.length) bestTest += "\n개념글 페이지 앞부분: " + h.replace(/\s+/g, " ").slice(0, 800);
+  } catch (e) { bestTest = "에러 " + e.message; }
+  const txt = [
+    `버전 ${GM_info?.script?.version || "?"} / ${location.href}`,
+    `저장 글 ${P.length}, 개념글 ${P.filter(p => p.best).length}, 본문 ${bodies.size}, meta ${JSON.stringify(meta)}`,
+    `말머리별: ${JSON.stringify(cats)}`,
+    `지금 페이지 vrow ${rows.length}개, 읽은 글 ${parseList(document.documentElement.outerHTML).list.length}개`,
+    `개념글 목록 테스트: ${bestTest}`,
+    `지금 페이지 첫 줄 HTML: ${(rows[1] || rows[0])?.outerHTML.replace(/\s+/g, " ").slice(0, 1500) || "없음"}`,
+  ].join("\n");
+  const o = $("#diagOut"); o.hidden = false; o.value = txt; o.select();
+  try { await navigator.clipboard.writeText(txt); setStatus("진단 정보를 복사했어요"); } catch { setStatus("아래 칸을 길게 눌러 전체 복사해 주세요"); }
 };
 $("#reset").onclick = () => {
   if (!confirm("모은 글 데이터를 전부 지울까요? (즐겨찾기는 유지)")) return;
