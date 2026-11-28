@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         아카 AI채팅 자료 검색기
 // @namespace    arca-search
-// @version      1.3.0
+// @version      1.3.1
 // @description  arca.live/b/characterai 글 목록을 직접 모아서 분류·검색·정렬(추천/댓글/조회/최신)하고, 들어올 때마다 새 글을 자동으로 반영합니다.
 // @match        https://arca.live/b/characterai*
 // @run-at       document-idle
@@ -412,9 +412,9 @@ details a{color:var(--tx2)}
               <button class="btn" id="stop">수집 멈추기</button>
               <button class="btn" id="export">JSON 내보내기</button>
               <button class="btn" id="theme">테마 전환</button>
-              <button class="btn" id="diag">진단 정보 복사</button>
               <button class="btn" id="reset">데이터 초기화</button>
-              <textarea id="diagOut" hidden readonly style="width:100%;height:140px;font:11px monospace"></textarea>
+              <button class="btn" id="diag">🩺 진단 정보 복사</button>
+              <textarea id="diagOut" hidden readonly style="width:100%;height:220px;font:11px monospace"></textarea>
             </div>
           </div>
         </div>
@@ -448,7 +448,9 @@ function ago(ts) {
 }
 const url = id => `${BOARD_PATH}/${id}`;
 let shown = cfg.pageSize, statusMsg = "", statusErr = false;
-function setStatus(m, err) { statusMsg = m; statusErr = !!err; paintStatus(); }
+const errLog = load("log_v1", []);
+function logErr(m) { errLog.push(`${new Date().toISOString()} ${m}`); while (errLog.length > 30) errLog.shift(); save("log_v1", errLog); }
+function setStatus(m, err) { if (err) logErr(m); statusMsg = m; statusErr = !!err; paintStatus(); }
 function paintStatus() {
   const el = $("#st"); if (!el) return;
   const n = Object.keys(posts).length;
@@ -526,26 +528,52 @@ $("#export").onclick = () => {
   const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `arca-${BOARD}-${new Date().toISOString().slice(0, 10)}.json`; a.click();
 };
 $("#diag").onclick = async () => {
-  const P = Object.values(posts), cats = {};
-  P.forEach(p => { cats[p.c || "(없음)"] = (cats[p.c || "(없음)"] || 0) + 1; });
+  setStatus("진단 중… (요청 2번)");
+  const P = Object.values(posts), cnt = f => P.reduce((m, p) => { const k = f(p) || "(없음)"; m[k] = (m[k] || 0) + 1; return m; }, {});
+  const sec = (t, v) => `\n## ${t}\n${typeof v === "string" ? v : JSON.stringify(v)}`;
+  const html = el => el ? el.outerHTML.replace(/\s+/g, " ").slice(0, 1500) : "없음";
+  const sel = (d, list) => list.map(q => `${q}: ${d.querySelectorAll(q).length}`).join(", ");
   const rows = document.querySelectorAll("a.vrow.column, div.vrow.column");
-  let bestTest = "";
+  // 개념글 목록 테스트
+  let best = "";
   try {
-    const r = await fetch(`${BOARD_PATH}?mode=best`, { credentials: "include" });
-    const h = await r.text(), l = parseList(h).list;
-    bestTest = `HTTP ${r.status}, 읽은 글 ${l.length}개, 첫 글 ${l[0] ? l[0].id + " " + l[0].t : "-"}, 최종주소 ${r.url}`;
-    if (!l.length) bestTest += "\n개념글 페이지 앞부분: " + h.replace(/\s+/g, " ").slice(0, 800);
-  } catch (e) { bestTest = "에러 " + e.message; }
+    const r = await fetch(`${BOARD_PATH}?mode=best`, { credentials: "include" }), h = await r.text(), l = parseList(h).list;
+    best = `HTTP ${r.status} · 최종주소 ${r.url} · 읽은 글 ${l.length}개\n앞 3개: ${JSON.stringify(l.slice(0, 3))}`;
+    if (!l.length) best += `\n페이지 앞부분: ${h.replace(/\s+/g, " ").slice(0, 1000)}`;
+  } catch (e) { best = "에러 " + e.message; }
+  // 본문 읽기 테스트 (가장 최근 글 하나)
+  let art = "";
+  const tid = artId || P.map(p => p.id).sort((a, b) => b - a)[0];
+  if (tid) {
+    try {
+      const r = await fetch(`${BOARD_PATH}/${tid}`, { credentials: "include" }), h = await r.text();
+      const d = new DOMParser().parseFromString(h, "text/html"), a = parseArticle(d);
+      art = `글 ${tid} · HTTP ${r.status} · 본문 ${a ? a.txt.length + "자, 다운로드 " + JSON.stringify(a.dl) : "못 읽음"}
+선택자: ${sel(d, [".article-body", ".article-content", ".fr-view", ".article-head", ".article-head .title", ".title-row .title", ".article-head .badge", ".article-head time", ".user-info"])}
+본문 앞 200자: ${a ? a.txt.slice(0, 200) : "-"}
+article-head HTML: ${html(d.querySelector(".article-head, .article-wrapper"))}`;
+    } catch (e) { art = "에러 " + e.message; }
+  }
   const txt = [
-    `버전 ${typeof GM_info !== "undefined" ? GM_info.script.version : "?"} / ${location.href}`,
-    `저장 글 ${P.length}, 개념글 ${P.filter(isBest).length} (목록표시 ${P.filter(p => p.best).length}), 본문 ${bodies.size}, meta ${JSON.stringify(meta)}`,
-    `말머리별: ${JSON.stringify(cats)}`,
-    `지금 페이지 vrow ${rows.length}개, 읽은 글 ${parseList(document.documentElement.outerHTML).list.length}개`,
-    `개념글 목록 테스트: ${bestTest}`,
-    `지금 페이지 첫 줄 HTML: ${(rows[1] || rows[0])?.outerHTML.replace(/\s+/g, " ").slice(0, 1500) || "없음"}`,
+    `# 아카 자료 검색기 진단 · ${new Date().toISOString()}`,
+    sec("환경", `버전 ${typeof GM_info !== "undefined" ? GM_info.script.version + " / " + GM_info.scriptHandler + " " + GM_info.version : "?"}\n주소 ${location.href}\nUA ${navigator.userAgent}\n화면 ${innerWidth}x${innerHeight}`),
+    sec("설정", cfg), sec("UI 상태", ui), sec("meta", meta),
+    sec("수집 현황", { 글: P.length, 개념글취급: P.filter(isBest).length, 개념글목록표시: P.filter(p => p.best).length, 본문저장: bodies.size, 본문처리완료: P.filter(p => p.hb).length,
+      본문실패: P.filter(p => p.bf).length, 다운로드있음: P.filter(p => p.dl?.length).length, 삭제됨: P.filter(p => p.gone).length, 반짝임: P.filter(p => glows(p)).length,
+      즐겨찾기: favs.size, 가장최근글: Math.max(0, ...P.map(p => p.id)), 가장오래된글: P.length ? Math.min(...P.map(p => p.id)) : 0 }),
+    sec("말머리별", cnt(p => p.c)), sec("종류별", cnt(p => p.ty)), sec("플랫폼별", cnt(p => p.pl)),
+    sec("추천 분포", cnt(p => p.r >= 50 ? "50+" : p.r >= 14 ? "14~49" : p.r >= 5 ? "5~13" : "0~4")),
+    sec("반짝임 탭 매칭", String(cfg.glowCats).split(",").map(c => `${c.trim()}: ${P.filter(p => normCat(p.c) === normCat(c)).length}개`).join(" / ")),
+    sec("최근 글 5개", P.sort((a, b) => b.id - a.id).slice(0, 5)),
+    sec("지금 페이지", `vrow ${rows.length}개 · 읽은 글 ${parseList(document.documentElement.outerHTML).list.length}개 · 반짝이는 줄 ${document.querySelectorAll(".as-glow").length}개
+선택자: ${sel(document, [".vrow.notice", ".col-title .title", ".badge", ".comment-count", ".col-view", ".col-rate", "time", ".article-content"])}
+일반 글 첫 줄 HTML: ${html([...rows].find(r => !r.classList.contains("notice")))}`),
+    sec("개념글 목록 테스트", best),
+    sec("본문 읽기 테스트", art || "대상 글 없음"),
+    sec("최근 에러", errLog.join("\n") || "없음"),
   ].join("\n");
   const o = $("#diagOut"); o.hidden = false; o.value = txt; o.select();
-  try { await navigator.clipboard.writeText(txt); setStatus("진단 정보를 복사했어요"); } catch { setStatus("아래 칸을 길게 눌러 전체 복사해 주세요"); }
+  try { await navigator.clipboard.writeText(txt); setStatus("진단 정보를 복사했어요. 그대로 붙여 주세요"); } catch { setStatus("아래 칸을 길게 눌러 전체 복사해 주세요"); }
 };
 $("#reset").onclick = () => {
   if (!confirm("모은 글 데이터를 전부 지울까요? (즐겨찾기는 유지)")) return;
