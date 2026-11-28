@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         아카 AI채팅 자료 검색기
 // @namespace    arca-search
-// @version      2.3.0
+// @version      2.4.0
 // @description  arca.live/b/characterai 글 목록을 직접 모아서 분류·검색·정렬(추천/댓글/조회/최신)하고, 들어올 때마다 새 글을 자동으로 반영합니다.
 // @match        https://arca.live/b/characterai*
 // @run-at       document-start
@@ -10,6 +10,7 @@
 // @grant        GM_deleteValue
 // @grant        GM_registerMenuCommand
 // @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
 // @connect      api.voyageai.com
 // @connect      openrouter.ai
 // @connect      api.typesafe.ai
@@ -30,21 +31,21 @@
    아카 페이지가 직접 여는 웹소켓의 주소·메시지를 기록만 함. 페이지보다 먼저 감싸야 해서 document-start 에서 실행.
    페이지 쪽에 작은 스크립트를 넣고, 받은 내용은 postMessage 로 넘겨받음. */
 const WSLOG_KEY = "wslog_v1";
-let onWsEvent = null;
+let onWsEvent = null, wsHook = "대기";
 const wsLog = (() => { try { return JSON.parse(GM_getValue(WSLOG_KEY) || "[]"); } catch { return []; } })();
 let wsSaveT = 0;
-function wsRecord(ev) {
+function wsRecord(ev, raw) {
+  if (typeof onWsEvent === "function") try { onWsEvent(ev, raw ?? ev.m); } catch {}
   wsLog.push(ev); while (wsLog.length > 40) wsLog.shift();
   clearTimeout(wsSaveT); wsSaveT = setTimeout(() => GM_setValue(WSLOG_KEY, JSON.stringify(wsLog)), 1000);
-  if (typeof onWsEvent === "function") onWsEvent(ev);
 }
 window.addEventListener("message", e => {
   const d = e.data;
-  if (e.source === window && d && d.__arcaSearchWS) wsRecord({ k: d.k, u: String(d.u || "").slice(0, 200), m: String(d.m || "").slice(0, 400), t: Date.now() });
+  if (e.source === window && d && d.__arcaSearchWS) wsRecord({ k: d.k, u: String(d.u || "").slice(0, 200), m: String(d.m || "").slice(0, 400), t: Date.now() }, String(d.m || ""));
 });
 try {
   const sc = document.createElement("script");
-  sc.textContent = `(() => { const W = window.WebSocket; if (!W || W.__as) return;
+  sc.textContent = `(() => { document.documentElement.setAttribute("data-asws", "1"); const W = window.WebSocket; if (!W || W.__as) return;
     const post = (k, u, m) => { try { window.postMessage({ __arcaSearchWS: 1, k, u, m }, "*"); } catch (e) {} };
     function H(url, prot) { const ws = prot === undefined ? new W(url) : new W(url, prot); post("open", url, "");
       ws.addEventListener("message", ev => post("msg", url, typeof ev.data === "string" ? ev.data : "[binary " + (ev.data.size || ev.data.byteLength || 0) + "]"));
@@ -53,9 +54,35 @@ try {
       return ws; }
     H.prototype = W.prototype; ["CONNECTING", "OPEN", "CLOSING", "CLOSED"].forEach(k => H[k] = W[k]); H.__as = 1;
     window.WebSocket = H; })();`;
-  const put = () => { const t = document.head || document.documentElement; if (!t) return false; t.appendChild(sc); sc.remove(); return true; };
+  const put = () => {
+    const t = document.head || document.documentElement; if (!t) return false;
+    t.appendChild(sc); sc.remove();
+    if (document.documentElement.getAttribute("data-asws")) wsHook = "페이지 스크립트";
+    else hookViaUnsafe();   // 보안 정책(CSP)이 막으면 바로 다른 방식으로
+    return true;
+  };
   if (!put()) { const mo = new MutationObserver(() => { if (put()) mo.disconnect(); }); mo.observe(document, { childList: true, subtree: true }); }
-} catch (e) { wsRecord({ k: "hook-fail", u: "", m: String(e), t: Date.now() }); }
+} catch (e) { wsRecord({ k: "hook-fail", u: "", m: String(e), t: Date.now() }); hookViaUnsafe(); }
+function hookViaUnsafe() {   // Tampermonkey의 unsafeWindow 로 페이지의 WebSocket 을 직접 감쌈 (Firefox는 exportFunction 필요)
+  try {
+    const UW = typeof unsafeWindow !== "undefined" ? unsafeWindow : null;
+    if (!UW || !UW.WebSocket) { wsHook = "실패: unsafeWindow 없음"; return; }
+    if (UW.WebSocket.__as) { wsHook = "이미 감쌈"; return; }
+    const W = UW.WebSocket;
+    const rec = (k, u, m) => wsRecord({ k, u: String(u).slice(0, 200), m: String(m || "").slice(0, 400), t: Date.now() }, String(m || ""));
+    const H = function (url, prot) {
+      const ws = prot === undefined ? new W(url) : new W(url, prot);
+      rec("open", url, "");
+      ws.addEventListener("message", ev => rec("msg", url, typeof ev.data === "string" ? ev.data : "[binary]"));
+      ws.addEventListener("close", ev => rec("close", url, ev.code + " " + ev.reason));
+      return ws;
+    };
+    const F = typeof exportFunction === "function" ? exportFunction(H, UW) : H;
+    try { F.prototype = W.prototype; ["CONNECTING", "OPEN", "CLOSING", "CLOSED"].forEach(k => { F[k] = W[k]; }); } catch {}
+    UW.WebSocket = F;
+    wsHook = "unsafeWindow" + (typeof exportFunction === "function" ? " + exportFunction" : "");
+  } catch (e) { wsHook = "실패: " + e; }
+}
 function main() {
 
 /* ============================== 설정 ============================== */
@@ -1326,7 +1353,7 @@ article-head HTML: ${html(d.querySelector(".article-head, .article-wrapper"))}`;
 일반 글 첫 줄 HTML: ${html([...rows].find(r => !r.classList.contains("notice") && !r.classList.contains("head")))}`),
     sec("개념글 목록 테스트", best),
     sec("본문 읽기 테스트", art || "대상 글 없음"),
-    sec("웹소켓 (아카 페이지가 연 것, 최근 40개)", wsLog.length ? wsLog.map(w => `${new Date(w.t).toISOString().slice(11, 19)} ${w.k} ${w.u} ${w.m}`).join("\n") : "기록 없음 (이 페이지에서 웹소켓을 안 열었거나, 페이지 보안 정책(CSP)이 막았을 수 있음)"),
+    sec("웹소켓 (아카 페이지가 연 것, 최근 40개)", `감싼 방식: ${wsHook}\n` + (wsLog.length ? wsLog.map(w => `${new Date(w.t).toISOString().slice(11, 19)} ${w.k} ${w.u} ${w.m}`).join("\n") : "기록 없음 (이 페이지에서 아카가 웹소켓을 열지 않음)")),
     sec("최근 에러", errLog.join("\n") || "없음"),
   ].join("\n");
   const o = $("#diagOut"); o.hidden = false; o.value = txt; o.select();
@@ -1374,7 +1401,7 @@ document.addEventListener("keydown", e => {
 try { GM_registerMenuCommand("자료 검색 열기", open); GM_registerMenuCommand("지금 업데이트", () => sync("auto")); } catch {}
 
 /* ---------- 지금 보는 목록 페이지는 요청 없이 바로 반영 ---------- */
-if (/^\/b\/characterai\/?$/.test(location.pathname)) {
+if (/^\/b\/characterai(\/\d+)?\/?$/.test(location.pathname)) {   // 목록 페이지 + 글 페이지 아래 목록
   const here = parseList(document.documentElement.outerHTML).list;
   upsert(here);
   save(K.posts, posts);
@@ -1436,6 +1463,29 @@ function applySeed() {
   meta.seedVer = S.ver; save(K.posts, posts); save(K.meta, meta);
   setStatus(`기본 데이터 ${n.toLocaleString()}개 글을 추가했어요 (${S.built} 기준)`);
 }
+
+/* ---------- 아카 알림 웹소켓으로 새 글 받기 (요청 없음) ----------
+   형식: n|{"link":"https://arca.live/b/<채널>/<글번호>[/<댓글ID>]","articleId":..,"articleTitle":"..","username":"..","datetime":"..","message":"<닉>님의 새 글 : <제목>"} */
+let wsNew = 0;
+onWsEvent = (ev, raw) => {
+  if (ev.k !== "msg" || !raw.startsWith("n|")) return;
+  let j; try { j = JSON.parse(raw.slice(2)); } catch { return; }
+  const m = String(j.link || "").match(/\/b\/([^/?#]+)\/(\d+)(?:\/(\d+))?/);
+  if (!m || decodeURIComponent(m[1]) !== BOARD) return;
+  const id = +j.articleId || +m[2];
+  if (m[3] || !/새 글/.test(j.message || "")) {           // 댓글·대댓글·아카콘 알림 → 댓글 수만 +1
+    if (posts[id] && /댓글|아카콘/.test(j.message || "")) { posts[id].cm = (posts[id].cm || 0) + 1; save(K.posts, posts); dataVer++; }
+    return;
+  }
+  if (!id || !j.articleTitle) return;
+  const isNew = !posts[id];
+  const dt = new Date(j.datetime || Date.now()), d = isNaN(dt) ? new Date().toISOString() : dt.toISOString();   // 날짜 형식을 몰라도 안전하게
+  const base = { id, t: String(j.articleTitle).trim(), a: String(j.username || "").trim() || posts[id]?.a || "", d: posts[id]?.d || d };
+  upsert([isNew ? { ...base, cm: 0, v: 0, r: 0 } : base]);   // 이미 있는 글은 추천·댓글·조회 수 유지
+  save(K.posts, posts);
+  if (isNew) { wsNew++; setStatus(`🔔 새 글 ${wsNew}개 (알림) · ${String(j.articleTitle).slice(0, 30)}`); }
+  render(); markPage();
+};
 
 /* ---------- 글 페이지 하단 시리즈 내비게이터 ---------- */
 function seriesNav() {
