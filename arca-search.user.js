@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         아카 AI채팅 자료 검색기
 // @namespace    arca-search
-// @version      1.6.0
+// @version      1.6.1
 // @description  arca.live/b/characterai 글 목록을 직접 모아서 분류·검색·정렬(추천/댓글/조회/최신)하고, 들어올 때마다 새 글을 자동으로 반영합니다.
 // @match        https://arca.live/b/characterai*
 // @run-at       document-idle
@@ -9,7 +9,7 @@
 // @grant        GM_setValue
 // @grant        GM_deleteValue
 // @grant        GM_registerMenuCommand
-// @require      https://raw.githubusercontent.com/Pyser08/arca-search/main/seed.js?v=2026-11-28-4140-7248
+// @require      https://raw.githubusercontent.com/Pyser08/arca-search/31623c1d2a53f4980ec4471f852edb443a9ab03b/seed.js
 // @noframes
 // @homepageURL  https://github.com/Pyser08/arca-search
 // @updateURL    https://raw.githubusercontent.com/Pyser08/arca-search/main/arca-search.user.js
