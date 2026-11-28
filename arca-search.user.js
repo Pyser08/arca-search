@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         아카 AI채팅 자료 검색기
 // @namespace    arca-search
-// @version      1.2.3
+// @version      1.3.0
 // @description  arca.live/b/characterai 글 목록을 직접 모아서 분류·검색·정렬(추천/댓글/조회/최신)하고, 들어올 때마다 새 글을 자동으로 반영합니다.
 // @match        https://arca.live/b/characterai*
 // @run-at       document-idle
@@ -29,6 +29,7 @@ const DEF = {
   pageSize: 60,       // 한 번에 보여줄 결과 수
   glowCats: "연구소,자료,에셋/모듈봇,AI봇,프롬",  // 이 탭(말머리)의 개념글은 노란 테두리로 반짝임
   bodyPerRun: 30,     // 자동 업데이트 1번에 본문을 새로 가져올 최대 글 수 (자료성 탭·개념글만)
+  bestRate: 14,       // 추천이 이 수 이상이면 개념글로 취급 (0=끔)
   glowRate: 0,        // 0보다 크면: 위 탭에서 추천이 이 수 이상인 글도 반짝임
 };
 
@@ -223,7 +224,7 @@ async function sync(mode) {   // mode: "auto" | "full"
    }
     // 자료성 탭 + 개념글 본문 (최신 글부터)
     const set = glowSet();
-    const q = Object.values(posts).filter(p => !p.hb && (p.best || set.has(normCat(p.c)))).sort((a, b) => b.id - a.id);
+    const q = Object.values(posts).filter(p => !p.hb && (isBest(p) || set.has(normCat(p.c)))).sort((a, b) => b.id - a.id);
     let fails = 0;
     const lim = mode === "full" ? q.length : Math.min(q.length, cfg.bodyPerRun);
     for (let i = 0; i < lim && !stopReq; i++) {
@@ -246,7 +247,8 @@ const PERIODS = { all: 0, w: 7, m: 30, q: 90, y: 365 };
 const SORTS = { new: "최신순", rate: "추천순", cm: "댓글순", view: "조회순", rel: "관련도순" };
 const normCat = s => String(s || "").replace(/\s+/g, "").toLowerCase();
 const glowSet = () => new Set(String(cfg.glowCats).split(",").map(normCat).filter(Boolean));
-const glows = (p, set = glowSet()) => set.has(normCat(p.c)) && (p.best || (cfg.glowRate > 0 && p.r >= cfg.glowRate));
+const isBest = p => !!p.best || (cfg.bestRate > 0 && p.r >= cfg.bestRate);
+const glows = (p, set = glowSet()) => set.has(normCat(p.c)) && (isBest(p) || (cfg.glowRate > 0 && p.r >= cfg.glowRate));
 function groups() {
   const map = new Map();
   for (const p of Object.values(posts)) {
@@ -261,7 +263,7 @@ function groups() {
     Object.assign(g, {
       id: top.id, t: top.t, a: top.a, c: top.c, ty: top.ty, pl: top.pl,
       f: [...new Set(g.ps.flatMap(p => p.f))],
-      best: g.ps.some(p => p.best), glow: g.ps.some(p => glows(p)),
+      best: g.ps.some(isBest), glow: g.ps.some(p => glows(p)),
       d: top.d, ts: Date.parse(top.d) || 0,
       r: g.ps.reduce((s, p) => s + p.r, 0), cm: g.ps.reduce((s, p) => s + p.cm, 0), v: g.ps.reduce((s, p) => s + p.v, 0),
     });
@@ -400,6 +402,7 @@ details a{color:var(--tx2)}
               <label>재갱신할 최근 일수</label><input type="number" data-cfg="refreshDays">
               <label>요청 간격(ms)</label><input type="number" data-cfg="delayMs">
               <label>전체 수집 최대 쪽수</label><input type="number" data-cfg="fullMaxPages">
+              <label>개념글 취급: 추천 N 이상</label><input type="number" data-cfg="bestRate">
               <label>반짝임: 탭(쉼표로 구분)</label><input type="text" data-cfg="glowCats" style="width:220px">
               <label>본문 가져오기: 1회 최대 글 수</label><input type="number" data-cfg="bodyPerRun">
               <label>반짝임: 추천 N 이상도 (0=개념글만)</label><input type="number" data-cfg="glowRate">
@@ -450,7 +453,7 @@ function paintStatus() {
   const el = $("#st"); if (!el) return;
   const n = Object.keys(posts).length;
   el.className = "st" + (statusErr ? " err" : "");
-  el.textContent = statusMsg || (n ? `글 ${n.toLocaleString()}개 · 개념글 ${Object.values(posts).filter(p => p.best).length}개 · 본문 ${bodies.size}개 · ${meta.last ? ago(meta.last) + " 업데이트" : ""}` : "");
+  el.textContent = statusMsg || (n ? `글 ${n.toLocaleString()}개 · 개념글 ${Object.values(posts).filter(isBest).length}개 · 본문 ${bodies.size}개 · ${meta.last ? ago(meta.last) + " 업데이트" : ""}` : "");
 }
 function chips(el, key, all, counts) {
   el.innerHTML = [["", "전체"], ...all.map(x => [x, x])].map(([v, l]) =>
@@ -535,7 +538,7 @@ $("#diag").onclick = async () => {
   } catch (e) { bestTest = "에러 " + e.message; }
   const txt = [
     `버전 ${typeof GM_info !== "undefined" ? GM_info.script.version : "?"} / ${location.href}`,
-    `저장 글 ${P.length}, 개념글 ${P.filter(p => p.best).length}, 본문 ${bodies.size}, meta ${JSON.stringify(meta)}`,
+    `저장 글 ${P.length}, 개념글 ${P.filter(isBest).length} (목록표시 ${P.filter(p => p.best).length}), 본문 ${bodies.size}, meta ${JSON.stringify(meta)}`,
     `말머리별: ${JSON.stringify(cats)}`,
     `지금 페이지 vrow ${rows.length}개, 읽은 글 ${parseList(document.documentElement.outerHTML).list.length}개`,
     `개념글 목록 테스트: ${bestTest}`,
