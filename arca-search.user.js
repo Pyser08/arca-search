@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         아카 AI채팅 자료 검색기
 // @namespace    arca-search
-// @version      2.1.0
+// @version      2.2.0
 // @description  arca.live/b/characterai 글 목록을 직접 모아서 분류·검색·정렬(추천/댓글/조회/최신)하고, 들어올 때마다 새 글을 자동으로 반영합니다.
 // @match        https://arca.live/b/characterai*
 // @run-at       document-idle
@@ -28,8 +28,9 @@
 const BOARD = "characterai";
 const BOARD_PATH = `/b/${BOARD}`;
 const DEF = {
+  autoStart: 1,       // 사이트 들어오면 바로 분석 (마크까지만)
   autoMin: 30,        // 마지막 업데이트 후 이 시간(분)이 지나면 들어올 때 자동 업데이트
-  refreshDays: 1,     // 자동 업데이트 때 최근 N일 글만 추천·댓글 수를 다시 갱신 (0=새 글만)
+  refreshDays: 0,     // 0 = 마크(지난번 최신 글)까지만. N이면 최근 N일 글의 추천·댓글 수도 다시 갱신
   delayMs: 1500,      // 페이지 요청 간격 (너무 줄이면 아카에서 막힘)
   fullMaxPages: 300,  // 전체 수집 시 최대 페이지
   pageSize: 60,       // 한 번에 보여줄 결과 수
@@ -45,6 +46,7 @@ const K = { posts: "posts_v1", meta: "meta_v1", cfg: "cfg_v1", fav: "fav_v1", ui
 const load = (k, d) => { try { const v = GM_getValue(k); return v == null ? d : (typeof v === "string" ? JSON.parse(v) : v); } catch { return d; } };
 const save = (k, v) => GM_setValue(k, JSON.stringify(v));
 const cfg = Object.assign({}, DEF, load(K.cfg, {}));
+if (!cfg.mig22) { cfg.refreshDays = 0; cfg.mig22 = 1; save(K.cfg, cfg); }
 if (!cfg.mig17) { if (cfg.refreshDays >= 7) cfg.refreshDays = 1; cfg.glowCats = String(cfg.glowCats).replace("에셋/모듈봇", "에셋·모듈봇"); cfg.mig17 = 1; save(K.cfg, cfg); }   // 예전 기본값 정리
 let posts = load(K.posts, {});          // id -> post
 let meta = load(K.meta, { last: 0, fullPage: 0, fullDone: false });
@@ -235,26 +237,32 @@ function upsert(list) {
 let busy = false, stopReq = false, dataVer = 0;
 async function sync(mode) {   // mode: "auto" | "full"
   if (busy) return;
-  busy = true; stopReq = false; posts = load(K.posts, posts); setStatus(mode === "full" ? "전체 수집 시작…" : "업데이트 중…");
+  busy = true; stopReq = false; posts = load(K.posts, posts); meta = load(K.meta, meta);
+  GM_setValue("lock_v1", String(Date.now()));          // 다른 탭이 동시에 돌지 않게
   const cutoff = Date.now() - cfg.refreshDays * 864e5;
-  let added = 0, err = null;
+  // 마크 = 지난번 분석 때 가장 최신 글 번호. 자동 업데이트는 이 글이 나오는 쪽까지만 읽음
+  if (meta.mark == null) meta.mark = Math.max(0, ...Object.keys(posts).map(Number));
+  const mark = meta.mark;
+  let added = 0, err = null, reached = false, top = mark;
+  setStatus(mode === "full" ? "전체 수집 시작…" : `업데이트 중… (#${mark}까지)`);
   try {
    for (const best of [false]) {   // 개념글 목록(mode=best)은 아카가 일반 목록을 돌려줘서 안 씀 — 개념글은 추천 수로 판단
     const pk = best ? "bestPage" : "fullPage";
     let page = mode === "full" ? Math.max(1, meta[pk] || 1) : 1;
     for (; page <= cfg.fullMaxPages && !stopReq; page++) {
       const list = await fetchPage(page, best);
-      if (!list.length) break;
+      if (!list.length) { reached = true; break; }
       if (best) list.forEach(p => { p.best = true; });
       const fresh = upsert(list); added += fresh;
+      top = Math.max(top, ...list.map(p => p.id));
+      GM_setValue("lock_v1", String(Date.now()));
       if (mode === "full") { meta[pk] = page + 1; }
       save(K.posts, posts); save(K.meta, meta);
-      setStatus(`${mode === "full" ? "전체 수집" : "업데이트"}${best ? " (개념글)" : ""} ${page}쪽 · 새 글 ${added}개`);
+      setStatus(`${mode === "full" ? "전체 수집" : "업데이트"} ${page}쪽 · 새 글 ${added}개${mode === "auto" ? ` (#${mark}까지)` : ""}`);
       if (mode === "auto") {
-        // 최근 N일 범위를 다 훑었고, 이미 아는 글까지 내려왔으면 그만
-        // 이 쪽에 새 글이 하나도 없고, 갱신 기간(최근 N일)도 벗어났으면 그만 — 이미 본 글은 다시 안 훑음
+        if (list.some(p => p.id <= mark)) reached = true;   // 마크한 글이 나온 쪽 → 여기까지
         const oldest = Math.min(...list.map(p => Date.parse(p.d) || Date.now()));
-        if (!fresh && oldest < cutoff) break;
+        if (reached && (!cfg.refreshDays || oldest < cutoff)) break;
       }
       await sleep(cfg.delayMs + Math.random() * 500);
     }
@@ -272,9 +280,12 @@ async function sync(mode) {   // mode: "auto" | "full"
       await sleep(cfg.delayMs + Math.random() * 500);
     }
   } catch (e) { err = e; }
-  meta.last = Date.now(); save(K.meta, meta); save(K.posts, posts);
-  busy = false; markPage();
-  setStatus(err ? `⚠ ${err.message}` : `완료 · 새 글 ${added}개`, !!err);
+  meta.last = Date.now();
+  // 마크까지 다 읽었을 때만 마크를 옮김 (중간에 끊기면 다음에 1쪽부터 다시 → 빈틈 없음)
+  if (mode === "auto" && reached && top > mark) { meta.prevMark = mark; meta.mark = top; }
+  save(K.meta, meta); save(K.posts, posts); GM_deleteValue("lock_v1");
+  busy = false; markPage(); dataVer++;
+  setStatus(err ? `⚠ ${err.message}` : `완료 · 새 글 ${added}개${mode === "auto" ? ` · 마크 #${meta.mark}` : ""}`, !!err);
   render();
 }
 
@@ -311,7 +322,7 @@ function groupsRaw() {
     Object.assign(g, {
       id: top.id, t: top.t, a: top.a, c: top.c, ty: top.ty, pl: top.pl, sk: seriesKey(top),
       f: [...new Set(g.ps.flatMap(p => p.f))],
-      best: g.ps.some(isBest), res: g.ps.some(isRes), glow: g.ps.some(p => glows(p)),
+      best: g.ps.some(isBest), nw: !!meta.prevMark && g.ps.some(p => p.id > meta.prevMark), res: g.ps.some(isRes), glow: g.ps.some(p => glows(p)),
       d: top.d, ts: Date.parse(top.d) || 0,
       r: g.ps.reduce((s, p) => s + p.r, 0), cm: g.ps.reduce((s, p) => s + p.cm, 0), v: g.ps.reduce((s, p) => s + p.v, 0),
       first: g.ps.length > 1 && !old.tu && old.t !== top.t ? old.t : "", firstId: old.id,
@@ -717,6 +728,7 @@ select.pill{appearance:none;-webkit-appearance:none;padding-right:24px;backgroun
 .tags{display:flex;gap:4px;flex-wrap:wrap;margin-top:6px}
 .b{background:var(--sf2);color:var(--tx2);border-radius:6px;padding:1px 7px;font-size:11.5px;white-space:nowrap}
 .b.pl{background:var(--acb);color:var(--ac)}
+.b.new{background:#e5484d;color:#fff;font-weight:700;letter-spacing:.3px}
 .b.best{background:var(--goldb);color:var(--gold);font-weight:600}
 .b.dl{background:var(--okb);color:var(--ok)}
 .b.gone{background:#fde2e0;color:#a3261c}
@@ -889,8 +901,9 @@ code{background:var(--sf2);border-radius:4px;padding:0 4px;font-size:12px}
           <h2 style="font-size:17px;margin:14px 0 0">⚙ 설정</h2>
           <h3>업데이트</h3>
           <div class="sg">
-            <div class="si"><span>자동 업데이트 간격 (분)<small>0이면 끔</small></span><input type="number" data-cfg="autoMin"></div>
-            <div class="si"><span>추천·댓글 수 다시 읽을 기간 (일)<small>0이면 새 글만</small></span><input type="number" data-cfg="refreshDays"></div>
+            <div class="si"><span>들어오면 바로 분석<small>1=켬, 0=끔 · 지난번 마크한 글까지만 읽어요</small></span><input type="number" data-cfg="autoStart"></div>
+            <div class="si"><span>머무는 동안 자동 업데이트 간격 (분)<small>0이면 끔</small></span><input type="number" data-cfg="autoMin"></div>
+            <div class="si"><span>추천·댓글 수 다시 읽을 기간 (일)<small>0이면 마크까지만 (가장 빠름)</small></span><input type="number" data-cfg="refreshDays"></div>
             <div class="si"><span>요청 간격 (ms)<small>1000 이상 권장 · 너무 짧으면 차단</small></span><input type="number" data-cfg="delayMs"></div>
             <div class="si"><span>본문 가져오기 (1회 최대 글 수)</span><input type="number" data-cfg="bodyPerRun"></div>
             <div class="si"><span>전체 수집 최대 쪽수</span><input type="number" data-cfg="fullMaxPages"></div>
@@ -983,7 +996,7 @@ function paintStatus() {
   const el = $("#st"); if (!el) return;
   const n = Object.keys(posts).length;
   el.className = "st" + (statusErr ? " err" : "");
-  el.textContent = statusMsg || (n ? `글 ${n.toLocaleString()}개 · 개념글 ${Object.values(posts).filter(isBest).length}개 · 본문 ${bodies.size}개 · ${meta.last ? ago(meta.last) + " 업데이트" : ""}` : "");
+  el.textContent = statusMsg || (n ? `글 ${n.toLocaleString()}개 · 개념글 ${Object.values(posts).filter(isBest).length}개 · 본문 ${bodies.size}개 · ${meta.last ? ago(meta.last) + " 업데이트" : ""}${meta.mark ? ` · 마크 #${meta.mark}` : ""}` : "");
 }
 function chips(el, key, all, counts) {   // 결과가 있는 항목만 (선택된 건 항상), 많은 순
   el.innerHTML = all.filter(v => counts[v] || ui[key] === v).sort((a, b) => (counts[b] || 0) - (counts[a] || 0)).map(v =>
@@ -1002,7 +1015,7 @@ function card(g, ws, hot) {
         <span class="cty">${esc(g.ty)}</span>
         <button class="fav${favs.has(g.id) ? " on" : ""}" data-fav="${g.id}" title="즐겨찾기">${favs.has(g.id) ? "★" : "☆"}</button>
       </div>
-      <div class="tags">${jp}${g.best ? `<span class="b best">🏅 개념글</span>` : ""}${g.gone ? `<span class="b gone">삭제됨</span>` : ""}${g.pl ? `<span class="b pl">${esc(g.pl)}</span>` : ""}<span class="b">${esc(g.ty)}</span>${g.dl.length ? `<span class="b dl" title="${esc(g.dl.join(", "))}">📎 ${esc(g.dl.join(" · "))}</span>` : ""}${g.f.slice(0, 4).map(f => `<span class="b f">#${esc(f)}</span>`).join("")}</div>
+      <div class="tags">${jp}${g.nw ? `<span class="b new" title="지난번 분석 이후 올라온 글">NEW</span>` : ""}${g.best ? `<span class="b best">🏅 개념글</span>` : ""}${g.gone ? `<span class="b gone">삭제됨</span>` : ""}${g.pl ? `<span class="b pl">${esc(g.pl)}</span>` : ""}<span class="b">${esc(g.ty)}</span>${g.dl.length ? `<span class="b dl" title="${esc(g.dl.join(", "))}">📎 ${esc(g.dl.join(" · "))}</span>` : ""}${g.f.slice(0, 4).map(f => `<span class="b f">#${esc(f)}</span>`).join("")}</div>
       ${g.first ? `<div class="first">첫 글 <a href="${url(g.firstId)}" target="_blank" rel="noopener">${hl(g.first, ws)}</a></div>` : ""}
       ${g.vers.length ? `<div class="vers" title="${esc(g.vers.join(" → "))}">버전 ${esc(g.vers.length > 6 ? g.vers.slice(0, 2).join(" → ") + " → … → " + g.vers.slice(-2).join(" → ") : g.vers.join(" → "))}</div>` : ""}
       <div class="mt">
@@ -1423,15 +1436,21 @@ markPage();
 
 /* ---------- 자동 업데이트 ---------- */
 let timer;
-function schedule() {
+const lockedByOther = () => Date.now() - (+GM_getValue("lock_v1") || 0) < 3 * 6e4;
+function schedule(first) {
   clearTimeout(timer);
+  if (!cfg.autoMin && !first) return;
+  if (first && cfg.autoStart !== 0) {   // 사이트에 들어오면 바로 분석 시작
+    timer = setTimeout(async () => { if (!busy && !lockedByOther()) await sync("auto"); schedule(); }, 2500);
+    return;
+  }
   if (!cfg.autoMin) return;
   const wait = Math.max(0, meta.last + cfg.autoMin * 6e4 - Date.now());
   timer = setTimeout(async () => {
     meta = load(K.meta, meta);                         // 다른 탭이 이미 했으면 건너뜀
-    if (Date.now() - meta.last >= cfg.autoMin * 6e4 && Object.keys(posts).length) await sync("auto");
+    if (Date.now() - meta.last >= cfg.autoMin * 6e4 && !lockedByOther()) await sync("auto");
     schedule();
   }, wait + 3000);
 }
-schedule();
+schedule(true);
 })();
