@@ -534,7 +534,7 @@ $("#diag").onclick = async () => {
     if (!l.length) bestTest += "\n개념글 페이지 앞부분: " + h.replace(/\s+/g, " ").slice(0, 800);
   } catch (e) { bestTest = "에러 " + e.message; }
   const txt = [
-    `버전 ${GM_info?.script?.version || "?"} / ${location.href}`,
+    `버전 ${typeof GM_info !== "undefined" ? GM_info.script.version : "?"} / ${location.href}`,
     `저장 글 ${P.length}, 개념글 ${P.filter(p => p.best).length}, 본문 ${bodies.size}, meta ${JSON.stringify(meta)}`,
     `말머리별: ${JSON.stringify(cats)}`,
     `지금 페이지 vrow ${rows.length}개, 읽은 글 ${parseList(document.documentElement.outerHTML).list.length}개`,
