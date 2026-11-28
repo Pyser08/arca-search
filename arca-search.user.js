@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         아카 AI채팅 자료 검색기
 // @namespace    arca-search
-// @version      1.2.0
+// @version      1.2.1
 // @description  arca.live/b/characterai 글 목록을 직접 모아서 분류·검색·정렬(추천/댓글/조회/최신)하고, 들어올 때마다 새 글을 자동으로 반영합니다.
 // @match        https://arca.live/b/characterai*
 // @run-at       document-idle
@@ -490,9 +490,9 @@ $("#close").onclick = close;
 $("#ov").addEventListener("click", e => { if (e.target.id === "ov") close(); });
 let qT;
 $("#q").value = ui.q;
-$("#q").addEventListener("input", e => {
+$("#q").addEventListener("input", () => {
   clearTimeout(qT);
-  qT = setTimeout(() => { ui.q = e.target.value; if (ui.q.trim() && ui.sort === "new") ui.sort = "rel"; if (!ui.q.trim() && ui.sort === "rel") ui.sort = "new"; shown = cfg.pageSize; saveUi(); render(); }, 150);
+  qT = setTimeout(() => { ui.q = $("#q").value; if (ui.q.trim() && ui.sort === "new") ui.sort = "rel"; if (!ui.q.trim() && ui.sort === "rel") ui.sort = "new"; shown = cfg.pageSize; saveUi(); render(); }, 150);
 });
 $("#sort").onchange = e => { ui.sort = e.target.value; saveUi(); render(); };
 $("#group").onclick = () => { ui.group = !ui.group; saveUi(); render(); };
